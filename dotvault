@@ -1,0 +1,1286 @@
+#!/bin/bash
+# dotvault - zero-dependency dotfile & SSH-key backup/restore
+# Requires only: bash, git, tar, gzip, openssl (or gpg), grep, find, sed.
+# Written for bash 3.2 (macOS default) compatibility: no associative
+# arrays, no mapfile, no `local -n`.
+
+set -eo pipefail
+
+VERSION="0.1.0"
+SELF="$(basename "$0")"
+UNAME="$(uname -s)"
+
+# ---------------------------------------------------------------------------
+# output helpers
+# ---------------------------------------------------------------------------
+
+QUIET="no"
+log()  { printf '%s\n' "$*"; }
+info() { [ "$QUIET" = "yes" ] && return 0; printf '\033[1;34m==>\033[0m %s\n' "$*"; }
+warn() { printf '\033[1;33m!!\033[0m %s\n' "$*" >&2; }
+err()  { printf '\033[1;31mERROR:\033[0m %s\n' "$*" >&2; }
+die()  { err "$*"; exit 1; }
+
+confirm() {
+  # confirm "prompt" -> 0 if yes
+  local prompt="$1"
+  local reply
+  read -r -p "$prompt [y/N] " reply
+  case "$reply" in
+    y|Y|yes|YES) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+require_cmd() {
+  command -v "$1" >/dev/null 2>&1 || die "required command not found: $1"
+}
+
+trim() {
+  local s="$1"
+  s="${s#"${s%%[![:space:]]*}"}"
+  s="${s%"${s##*[![:space:]]}"}"
+  printf '%s' "$s"
+}
+
+# ---------------------------------------------------------------------------
+# vault directory resolution: --dir flag > DOTVAULT_DIR env > default
+# ---------------------------------------------------------------------------
+
+resolve_vault_dir() {
+  local dir=""
+  local args=("$@")
+  local i n
+  n=${#args[@]}
+  for ((i = 0; i < n; i++)); do
+    if [ "${args[$i]}" = "--dir" ] && [ $((i + 1)) -lt "$n" ]; then
+      dir="${args[$((i + 1))]}"
+    fi
+  done
+  if [ -n "$dir" ]; then
+    printf '%s\n' "$dir"
+  elif [ -n "${DOTVAULT_DIR:-}" ]; then
+    printf '%s\n' "$DOTVAULT_DIR"
+  else
+    printf '%s\n' "$HOME/.dotvault"
+  fi
+}
+
+
+# ---------------------------------------------------------------------------
+# lock
+# ---------------------------------------------------------------------------
+
+# .state holds the lock, tmp decrypted material, and logs - it must exist
+# and be private (0700) before anything writes plaintext into it. Every
+# command that touches .state/tmp calls this first, not just backup.
+ensure_state_dir() {
+  mkdir -p "$VAULT_DIR/.state/tmp" "$VAULT_DIR/.state/log"
+  chmod 700 "$VAULT_DIR/.state" "$VAULT_DIR/.state/tmp"
+}
+
+# plaintext tmp files (decrypted secret tars, etc.) are registered here so
+# they get removed even if the command dies partway through - see the
+# universal trap set in main().
+TMP_CLEANUP_PATHS=()
+register_cleanup() { TMP_CLEANUP_PATHS+=("$1"); }
+run_cleanup() {
+  local p
+  for p in "${TMP_CLEANUP_PATHS[@]:-}"; do
+    [ -n "$p" ] && rm -f "$p"
+  done
+  return 0
+}
+
+LOCK_DIR=""
+
+acquire_lock() {
+  ensure_state_dir
+  LOCK_DIR="$VAULT_DIR/.state/lock"
+  if ! mkdir "$LOCK_DIR" 2>/dev/null; then
+    die "another dotvault operation appears to be running (lock: $LOCK_DIR). If you're sure it's stale, remove it manually."
+  fi
+}
+
+release_lock() {
+  [ -n "$LOCK_DIR" ] && [ -d "$LOCK_DIR" ] && rmdir "$LOCK_DIR" 2>/dev/null
+  LOCK_DIR=""
+}
+
+# ---------------------------------------------------------------------------
+# config: allowlisted KEY=VALUE, parsed via case (never sourced)
+# PASSPHRASE_CMD is the one deliberate, documented exception: its value is
+# executed, but only because it is the user's own explicit configuration for
+# retrieving a secret, not arbitrary code from a possibly-tampered clone.
+# ---------------------------------------------------------------------------
+
+CFG_REMOTE=""
+CFG_BRANCH="main"
+CFG_ENCRYPTION_BACKEND="auto"
+CFG_PBKDF2_ITER="600000"
+CFG_PASSPHRASE_CMD=""
+CFG_AUTO_PUSH="yes"
+CFG_ALLOW_PUBLIC_REMOTE="no"
+CFG_SCHEDULE_HOUR="9"
+CFG_SCHEDULE_MINUTE="0"
+
+default_passphrase_cmd() {
+  if [ "$UNAME" = "Darwin" ]; then
+    printf '%s\n' "security find-generic-password -s dot-vault -w"
+  else
+    printf '%s\n' ""
+  fi
+}
+
+load_config() {
+  local file="$VAULT_DIR/config"
+  [ -f "$file" ] || return 0
+  local line key value
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="$(trim "$line")"
+    [ -z "$line" ] && continue
+    case "$line" in \#*) continue ;; esac
+    key="${line%%=*}"
+    value="${line#*=}"
+    key="$(trim "$key")"
+    value="$(trim "$value")"
+    case "$key" in
+      REMOTE) CFG_REMOTE="$value" ;;
+      BRANCH) CFG_BRANCH="$value" ;;
+      ENCRYPTION_BACKEND) CFG_ENCRYPTION_BACKEND="$value" ;;
+      PBKDF2_ITER) CFG_PBKDF2_ITER="$value" ;;
+      PASSPHRASE_CMD) CFG_PASSPHRASE_CMD="$value" ;;
+      AUTO_PUSH) CFG_AUTO_PUSH="$value" ;;
+      ALLOW_PUBLIC_REMOTE) CFG_ALLOW_PUBLIC_REMOTE="$value" ;;
+      SCHEDULE_HOUR) CFG_SCHEDULE_HOUR="$value" ;;
+      SCHEDULE_MINUTE) CFG_SCHEDULE_MINUTE="$value" ;;
+      *) warn "config: ignoring unknown key '$key'" ;;
+    esac
+  done < "$file"
+}
+
+write_config() {
+  cat > "$VAULT_DIR/config" <<EOF
+# dotvault config - KEY=VALUE, parsed (not sourced). Comments start with #.
+REMOTE=$CFG_REMOTE
+BRANCH=$CFG_BRANCH
+ENCRYPTION_BACKEND=$CFG_ENCRYPTION_BACKEND
+PBKDF2_ITER=$CFG_PBKDF2_ITER
+PASSPHRASE_CMD=$CFG_PASSPHRASE_CMD
+AUTO_PUSH=$CFG_AUTO_PUSH
+ALLOW_PUBLIC_REMOTE=$CFG_ALLOW_PUBLIC_REMOTE
+SCHEDULE_HOUR=$CFG_SCHEDULE_HOUR
+SCHEDULE_MINUTE=$CFG_SCHEDULE_MINUTE
+EOF
+}
+
+# ---------------------------------------------------------------------------
+# manifest
+# ---------------------------------------------------------------------------
+
+PLAIN_ENTRIES=()
+SECRET_ENTRIES=()
+EXCLUDE_ENTRIES=()
+
+default_manifest_template() {
+  cat <<'EOF'
+# dotvault manifest
+# Paths are relative to $HOME unless absolute. A trailing "/" means
+# "back this directory up recursively". Lines starting with # are comments.
+# Entries here were found on this machine; commented lines are common
+# dotfiles dotvault did not find - uncomment to track them.
+
+[plain]
+%PLAIN_FOUND%
+
+[secret]
+%SECRET_FOUND%
+
+[exclude]
+*_history
+*.sock
+.DS_Store
+*.log
+EOF
+}
+
+parse_manifest() {
+  local file="$VAULT_DIR/manifest"
+  [ -f "$file" ] || die "manifest not found: $file"
+  PLAIN_ENTRIES=()
+  SECRET_ENTRIES=()
+  EXCLUDE_ENTRIES=()
+  local section="" line
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="$(trim "$line")"
+    [ -z "$line" ] && continue
+    case "$line" in
+      \#*) continue ;;
+      \[plain\]) section="plain"; continue ;;
+      \[secret\]) section="secret"; continue ;;
+      \[exclude\]) section="exclude"; continue ;;
+    esac
+    case "$section" in
+      plain) PLAIN_ENTRIES+=("$line") ;;
+      secret) SECRET_ENTRIES+=("$line") ;;
+      exclude) EXCLUDE_ENTRIES+=("$line") ;;
+    esac
+  done < "$file"
+}
+
+is_excluded() {
+  local path="$1" base pat
+  base="$(basename "$path")"
+  for pat in "${EXCLUDE_ENTRIES[@]:-}"; do
+    [ -z "$pat" ] && continue
+    case "$base" in
+      $pat) return 0 ;;
+    esac
+    case "$path" in
+      $pat) return 0 ;;
+    esac
+  done
+  return 1
+}
+
+# expand a manifest tier (array of entries passed as args) to a flat list of
+# absolute file paths, one per line, honoring recursive dirs and excludes.
+expand_entries() {
+  local entry abs f
+  for entry in "$@"; do
+    [ -z "$entry" ] && continue
+    case "$entry" in
+      /*) abs="$entry" ;;
+      *) abs="$HOME/$entry" ;;
+    esac
+    if [ "${entry%/}" != "$entry" ]; then
+      [ -d "$abs" ] || continue
+      while IFS= read -r f; do
+        is_excluded "$f" || printf '%s\n' "$f"
+      done < <(find "$abs" -type f 2>/dev/null)
+    else
+      # scoped IFS=newline: glob still expands to one match per file, but a
+      # path containing spaces (e.g. "My Folder/*.txt") doesn't get
+      # word-split into bogus fragments before the glob even runs.
+      local old_ifs="$IFS"
+      IFS=$'\n'
+      for f in $abs; do
+        [ -e "$f" ] || continue
+        if [ -d "$f" ]; then
+          local ff
+          while IFS= read -r ff; do
+            is_excluded "$ff" || printf '%s\n' "$ff"
+          done < <(find "$f" -type f 2>/dev/null)
+        else
+          is_excluded "$f" || printf '%s\n' "$f"
+        fi
+      done
+      IFS="$old_ifs"
+    fi
+  done
+}
+
+plain_files()  { expand_entries "${PLAIN_ENTRIES[@]:-}"; }
+secret_files() { expand_entries "${SECRET_ENTRIES[@]:-}"; }
+
+# relative path of an absolute file under $HOME (fails if outside $HOME)
+rel_to_home() {
+  local f="$1"
+  case "$f" in
+    "$HOME"/*) printf '%s\n' "${f#"$HOME"/}" ;;
+    *) return 1 ;;
+  esac
+}
+
+# ---------------------------------------------------------------------------
+# common dotfile candidates used by `init` to seed the manifest
+# ---------------------------------------------------------------------------
+
+COMMON_PLAIN_CANDIDATES=(
+  ".zshrc" ".zprofile" ".bashrc" ".bash_profile" ".profile"
+  ".gitconfig" ".gitignore_global" ".vimrc" ".tmux.conf"
+  ".editorconfig" ".npmrc" ".curlrc" ".inputrc"
+  ".config/kitty/" ".config/nvim/" ".config/git/" ".config/starship.toml"
+)
+COMMON_SECRET_CANDIDATES=(
+  ".ssh/"
+)
+COMMON_SECRET_CAUTION_CANDIDATES=(
+  ".aws/" ".gnupg/" ".netrc"
+)
+
+# ---------------------------------------------------------------------------
+# leak scan - runs over the plain tier before every commit
+# ---------------------------------------------------------------------------
+
+leak_scan() {
+  local dir="$1"
+  local pattern
+  # No empty alternation branches (e.g. "(RSA |)") - some grep
+  # implementations (ugrep in particular) error out on those instead of
+  # matching, and a scan that errors must not be treated as "no hits".
+  pattern='BEGIN ([A-Z]+ )*PRIVATE KEY|ghp_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]+|BEGIN PGP PRIVATE'
+  local hits status
+  if hits="$(command grep -RIlE "$pattern" "$dir" 2>/dev/null)"; then
+    status=0
+  else
+    status=$?
+  fi
+  if [ "$status" -gt 1 ]; then
+    die "leak-scan failed to run (grep exit $status) - refusing to commit until this is fixed"
+  fi
+  if [ -n "$hits" ]; then
+    err "leak-scan found likely secrets in the plain tier - refusing to commit:"
+    printf '%s\n' "$hits" | sed 's/^/  /'
+    err "move these into the [secret] section of the manifest, or scrub them, then re-run."
+    return 1
+  fi
+  return 0
+}
+
+# ---------------------------------------------------------------------------
+# passphrase acquisition: PASSPHRASE_CMD > DOTVAULT_PASSPHRASE env > prompt
+# Never accepted as a CLI argument (would leak via `ps`).
+# ---------------------------------------------------------------------------
+
+get_passphrase() {
+  local confirm_new="${1:-no}"
+  local pass pass2
+  if [ -n "$CFG_PASSPHRASE_CMD" ]; then
+    pass="$(eval "$CFG_PASSPHRASE_CMD" 2>/dev/null || true)"
+    if [ -n "$pass" ]; then
+      printf '%s' "$pass"
+      return 0
+    fi
+    warn "PASSPHRASE_CMD produced no output, falling back"
+  fi
+  if [ -n "${DOTVAULT_PASSPHRASE:-}" ]; then
+    printf '%s' "$DOTVAULT_PASSPHRASE"
+    return 0
+  fi
+  if [ ! -t 0 ]; then
+    die "no passphrase available (PASSPHRASE_CMD unset, DOTVAULT_PASSPHRASE unset, and stdin is not a terminal)"
+  fi
+  read -r -s -p "Vault passphrase: " pass
+  printf '\n' >&2
+  if [ "$confirm_new" = "yes" ]; then
+    read -r -s -p "Confirm passphrase: " pass2
+    printf '\n' >&2
+    [ "$pass" = "$pass2" ] || die "passphrases did not match"
+  fi
+  [ -n "$pass" ] || die "empty passphrase"
+  printf '%s' "$pass"
+}
+
+# ---------------------------------------------------------------------------
+# crypto backend
+# ---------------------------------------------------------------------------
+
+detect_backend() {
+  case "$CFG_ENCRYPTION_BACKEND" in
+    gpg) echo gpg; return 0 ;;
+    openssl) echo openssl; return 0 ;;
+    auto|"")
+      if command -v gpg >/dev/null 2>&1; then
+        echo gpg
+      else
+        echo openssl
+      fi
+      return 0
+      ;;
+    *) die "unknown ENCRYPTION_BACKEND: $CFG_ENCRYPTION_BACKEND" ;;
+  esac
+}
+
+check_openssl_pbkdf2() {
+  # Hard-fail rather than silently falling back to the weak legacy KDF.
+  if printf 'x' | openssl enc -aes-256-cbc -salt -pbkdf2 -pass pass:probe 2>/dev/null >/dev/null; then
+    return 0
+  fi
+  return 1
+}
+
+# compute HMAC-SHA256 over a file's bytes, given a passphrase and salt(hex)
+hmac_of_file() {
+  local file="$1" passphrase="$2" salt_hex="$3"
+  local mac_key
+  mac_key="$(printf '%s:dotvault-mac-v1:%s' "$passphrase" "$salt_hex" | openssl dgst -sha256 -r | awk '{print $1}')"
+  openssl dgst -sha256 -mac HMAC -macopt "hexkey:$mac_key" -r "$file" | awk '{print $1}'
+}
+
+encrypt_secrets_openssl() {
+  local tar_file="$1" out_enc="$2" out_meta="$3" iter="$4"
+  local tmp_dir="$VAULT_DIR/.state/tmp"
+  mkdir -p "$tmp_dir"
+  chmod 700 "$VAULT_DIR/.state" "$tmp_dir" 2>/dev/null || true
+  check_openssl_pbkdf2 || die "openssl on this system does not support -pbkdf2; refusing to use the weak legacy KDF. Install a newer openssl or set ENCRYPTION_BACKEND=gpg."
+
+  local pass
+  pass="$(get_passphrase yes)"
+
+  local enc_tmp="$tmp_dir/secrets.enc.tmp.$$"
+  if ! gzip -c "$tar_file" \
+      | openssl enc -aes-256-cbc -salt -pbkdf2 -iter "$iter" -md sha256 -pass fd:3 -out "$enc_tmp" 3< <(printf '%s' "$pass"); then
+    rm -f "$enc_tmp"
+    unset pass
+    die "encryption failed"
+  fi
+
+  local salt_hex mac_value nfiles created host
+  salt_hex="$(openssl rand -hex 16)"
+  mac_value="$(hmac_of_file "$enc_tmp" "$pass" "$salt_hex")"
+  nfiles="$(tar -tf "$tar_file" | wc -l | tr -d ' ')"
+  created="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  host="$(hostname -s 2>/dev/null || hostname)"
+  unset pass
+
+  mv "$enc_tmp" "$out_enc"
+  cat > "$out_meta" <<EOF
+format=1
+backend=openssl
+cipher=aes-256-cbc
+kdf=pbkdf2-sha256
+iter=$iter
+mac=hmac-sha256
+mac_salt=$salt_hex
+mac_value=$mac_value
+created=$created
+host=$host
+files=$nfiles
+EOF
+}
+
+decrypt_secrets_openssl() {
+  local enc_file="$1" meta_file="$2" out_tar="$3"
+  local mac_salt mac_value pass computed
+  mac_salt="$(get_meta "$meta_file" mac_salt)"
+  mac_value="$(get_meta "$meta_file" mac_value)"
+  pass="$(get_passphrase no)"
+
+  computed="$(hmac_of_file "$enc_file" "$pass" "$mac_salt")"
+  if [ "$computed" != "$mac_value" ]; then
+    unset pass
+    die "integrity check failed (HMAC mismatch) - the blob is corrupt, tampered, or the passphrase is wrong. Aborting before decrypt."
+  fi
+
+  local iter
+  iter="$(get_meta "$meta_file" iter)"
+  if ! openssl enc -d -aes-256-cbc -pbkdf2 -iter "$iter" -md sha256 -pass fd:3 -in "$enc_file" -out "$out_tar" 3< <(printf '%s' "$pass") 2>/dev/null; then
+    unset pass
+    rm -f "$out_tar"
+    die "decryption failed - wrong passphrase?"
+  fi
+  unset pass
+}
+
+encrypt_secrets_gpg() {
+  require_cmd gpg
+  local tar_file="$1" out_enc="$2" out_meta="$3"
+  local tmp_dir="$VAULT_DIR/.state/tmp"
+  mkdir -p "$tmp_dir"
+  local pass
+  pass="$(get_passphrase yes)"
+  local enc_tmp="$tmp_dir/secrets.enc.tmp.$$"
+  if ! gzip -c "$tar_file" \
+      | gpg --batch --yes --symmetric --cipher-algo AES256 --s2k-mode 3 --s2k-count 65011712 \
+            --pinentry-mode loopback --passphrase-fd 3 -o "$enc_tmp" 3< <(printf '%s' "$pass"); then
+    rm -f "$enc_tmp"
+    unset pass
+    die "gpg encryption failed"
+  fi
+  unset pass
+  local nfiles created host
+  nfiles="$(tar -tf "$tar_file" | wc -l | tr -d ' ')"
+  created="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  host="$(hostname -s 2>/dev/null || hostname)"
+  mv "$enc_tmp" "$out_enc"
+  cat > "$out_meta" <<EOF
+format=1
+backend=gpg
+cipher=aes256
+kdf=s2k3-65011712
+mac=gpg-mdc
+created=$created
+host=$host
+files=$nfiles
+EOF
+}
+
+decrypt_secrets_gpg() {
+  require_cmd gpg
+  local enc_file="$1" out_tar="$2"
+  local pass
+  pass="$(get_passphrase no)"
+  if ! gpg --batch --yes --decrypt --pinentry-mode loopback --passphrase-fd 3 -o "$out_tar" "$enc_file" 3< <(printf '%s' "$pass") 2>/dev/null; then
+    unset pass
+    rm -f "$out_tar"
+    die "decryption failed (bad passphrase or corrupt/tampered blob - gpg's MDC would have caught tampering)"
+  fi
+  unset pass
+}
+
+# create an UNCOMPRESSED tar from a file-of-paths RELATIVE TO $HOME
+# (gzip is applied later, separately, since gzip embeds a creation
+# timestamp that would make two tars of identical content hash
+# differently and defeat change detection). Members are stored relative
+# to $HOME (via -C) rather than as absolute paths, so a restore on a
+# different machine - with a different $HOME - lands in the right place
+# instead of being extracted under $HOME/<original-absolute-path>.
+tar_create_from_list() {
+  local out="$1" list="$2"
+  tar -cf "$out" -C "$HOME" -T "$list" 2>/dev/null
+}
+
+# build a file-of-paths (one per line) relative to $HOME from a stream of
+# absolute paths on stdin; skips (with a warning) anything outside $HOME.
+abs_list_to_home_relative() {
+  local f rel
+  while IFS= read -r f; do
+    [ -z "$f" ] && continue
+    rel="$(rel_to_home "$f")" || { warn "skipping secret file outside \$HOME: $f"; continue; }
+    printf '%s\n' "$rel"
+  done
+}
+
+get_meta() {
+  # no pipe here on purpose: under "set -o pipefail", grep finding nothing
+  # (a normal, expected outcome for an optional key) would make the whole
+  # pipeline - and thus the script, under set -e - die.
+  local file="$1" key="$2" line
+  line="$(grep -m1 "^${key}=" "$file" 2>/dev/null || true)"
+  printf '%s\n' "${line#*=}"
+}
+
+# ---------------------------------------------------------------------------
+# public-remote guard
+# ---------------------------------------------------------------------------
+
+# Best-effort: figure out if a remote is one of the big forges and, if so,
+# whether it's anonymously readable there. Handles plain https/http, ssh://,
+# and scp-style (incl. multi-identity host aliases like
+# git@github.com-work:owner/repo.git, which still resolve to github.com).
+# If the URL can't be confidently parsed, fail OPEN (skip the check, warn) -
+# this guard is defense-in-depth, not the only line of defense, and
+# silently blocking every backup forever is its own availability failure.
+remote_is_public() {
+  local url="$1" host path forge https_url rest
+
+  case "$url" in
+    ssh://*)
+      rest="${url#ssh://}"
+      rest="${rest#*@}"
+      host="${rest%%/*}"
+      host="${host%%:*}"
+      path="${rest#*/}"
+      ;;
+    https://*|http://*)
+      rest="${url#*://}"
+      rest="${rest#*@}"
+      host="${rest%%/*}"
+      path="${rest#*/}"
+      ;;
+    *@*:*)
+      host="${url#*@}"; host="${host%%:*}"
+      path="${url#*:}"
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+
+  case "$host" in
+    *github.com*) forge="github.com" ;;
+    *gitlab.com*) forge="gitlab.com" ;;
+    *bitbucket.org*) forge="bitbucket.org" ;;
+    *) return 1 ;;
+  esac
+
+  if [ -z "$path" ]; then
+    warn "public-remote check: could not parse a repo path out of '$url' - skipping check (fail-open)"
+    return 1
+  fi
+
+  path="${path%.git}.git"
+  https_url="https://$forge/$path"
+
+  if GIT_TERMINAL_PROMPT=0 git -c credential.helper= ls-remote "$https_url" >/dev/null 2>&1; then
+    return 0
+  fi
+  return 1
+}
+
+# ---------------------------------------------------------------------------
+# commands
+# ---------------------------------------------------------------------------
+
+cmd_init() {
+  local remote="" from="" yes="no"
+  local args=("$@")
+  local i=0 n=${#args[@]}
+  while [ $i -lt $n ]; do
+    case "${args[$i]}" in
+      --dir) i=$((i+2)) ;;
+      --remote) remote="${args[$((i+1))]}"; i=$((i+2)) ;;
+      --from) from="${args[$((i+1))]}"; i=$((i+2)) ;;
+      --yes) yes="yes"; i=$((i+1)) ;;
+      *) die "init: unknown argument ${args[$i]}" ;;
+    esac
+  done
+
+  if [ -e "$VAULT_DIR" ] && [ "$(ls -A "$VAULT_DIR" 2>/dev/null)" ]; then
+    die "vault directory already exists and is non-empty: $VAULT_DIR"
+  fi
+
+  if [ -n "$from" ]; then
+    info "cloning existing vault from $from"
+    clone_vault "$from" "$VAULT_DIR"
+    ensure_state_dir
+    ensure_gitignore
+    info "vault cloned into $VAULT_DIR"
+    info "run '$SELF restore' when you're ready to apply it to this machine."
+    return 0
+  fi
+
+  info "creating new vault at $VAULT_DIR"
+  mkdir -p "$VAULT_DIR/vault/plain"
+  ensure_state_dir
+
+  CFG_REMOTE="$remote"
+  CFG_PASSPHRASE_CMD="$(default_passphrase_cmd)"
+  write_config
+
+  info "scanning \$HOME for common dotfiles..."
+  local plain_found=() plain_missing=() secret_found=() secret_caution=()
+  local c
+  for c in "${COMMON_PLAIN_CANDIDATES[@]}"; do
+    if [ -e "$HOME/$c" ] || [ -e "$HOME/${c%/}" ]; then
+      plain_found+=("$c")
+    else
+      plain_missing+=("$c")
+    fi
+  done
+  for c in "${COMMON_SECRET_CANDIDATES[@]}"; do
+    [ -e "$HOME/${c%/}" ] && secret_found+=("$c")
+  done
+  for c in "${COMMON_SECRET_CAUTION_CANDIDATES[@]}"; do
+    [ -e "$HOME/${c%/}" ] && secret_caution+=("$c")
+  done
+
+  {
+    echo "# dotvault manifest"
+    echo "# Paths are relative to \$HOME unless absolute. A trailing \"/\" means"
+    echo "# \"back this directory up recursively\". Lines starting with # are comments."
+    echo
+    echo "[plain]"
+    for c in "${plain_found[@]:-}"; do [ -n "$c" ] && echo "$c"; done
+    for c in "${plain_missing[@]:-}"; do [ -n "$c" ] && echo "#$c"; done
+    echo
+    echo "[secret]"
+    for c in "${secret_found[@]:-}"; do [ -n "$c" ] && echo "$c"; done
+    echo "# The following are common but security-sensitive - review before enabling:"
+    for c in "${secret_caution[@]:-}"; do [ -n "$c" ] && echo "#$c  # contains long-lived credentials"; done
+    echo
+    echo "[exclude]"
+    echo "*_history"
+    echo "*.sock"
+    echo ".DS_Store"
+    echo "*.log"
+  } > "$VAULT_DIR/manifest"
+
+  cd "$VAULT_DIR"
+  git init -q
+  ensure_gitignore
+  git add -A
+  git commit -q -m "dotvault: initialize vault" || true
+  if [ -n "$remote" ]; then
+    git remote add origin "$remote"
+    info "remote 'origin' set to $remote (nothing pushed yet - run '$SELF backup' when ready)"
+  fi
+
+  info "manifest generated at $VAULT_DIR/manifest - review it before your first backup:"
+  info "  ${#plain_found[@]} plain files found, ${#secret_found[@]} secret paths found"
+
+  if [ "$yes" != "yes" ] && [ "$UNAME" = "Darwin" ] && [ -t 0 ]; then
+    if confirm "Store your vault passphrase in the macOS Keychain now?"; then
+      cmd_pass set
+    fi
+  fi
+
+  info "init complete. Review $VAULT_DIR/manifest, then run '$SELF backup'."
+  return 0
+}
+
+ensure_gitignore() {
+  cat > "$VAULT_DIR/.gitignore" <<'EOF'
+.state/
+EOF
+}
+
+# clone a vault repo and make sure a real branch ends up checked out - the
+# bare remote's HEAD symref may still point at a branch (e.g. master) that
+# was never pushed to, leaving an empty working tree after a plain clone.
+clone_vault() {
+  local from="$1" dest="$2"
+  git clone -q "$from" "$dest"
+  if [ ! -f "$dest/manifest" ]; then
+    local branch
+    branch="$(git -C "$dest" branch -r 2>/dev/null | sed 's#origin/##' | grep -v '^HEAD' | grep -v '\->' | awk '{print $1}' | grep -m1 '^main$\|^master$' || true)"
+    [ -z "$branch" ] && branch="$(git -C "$dest" branch -r 2>/dev/null | sed 's#origin/##' | grep -v '^HEAD' | grep -v '\->' | awk '{print $1}' | head -n1 || true)"
+    [ -n "$branch" ] && git -C "$dest" checkout -q "$branch"
+  fi
+  return 0
+}
+
+rebuild_plain_tier() {
+  local plain_dir="$VAULT_DIR/vault/plain"
+  rm -rf "$plain_dir"
+  mkdir -p "$plain_dir"
+  local f rel dest
+  while IFS= read -r f; do
+    [ -z "$f" ] && continue
+    rel="$(rel_to_home "$f")" || { warn "skipping plain file outside \$HOME: $f"; continue; }
+    dest="$plain_dir/$rel"
+    mkdir -p "$(dirname "$dest")"
+    cp -p "$f" "$dest"
+  done < <(plain_files)
+}
+
+cmd_backup() {
+  local no_push="no" quiet="no"
+  local args=("$@")
+  local i=0 n=${#args[@]}
+  while [ $i -lt $n ]; do
+    case "${args[$i]}" in
+      --dir) i=$((i+2)) ;;
+      --no-push) no_push="yes"; i=$((i+1)) ;;
+      --quiet) quiet="yes"; i=$((i+1)) ;;
+      *) die "backup: unknown argument ${args[$i]}" ;;
+    esac
+  done
+  [ "$quiet" = "yes" ] && QUIET="yes"
+
+  [ -d "$VAULT_DIR" ] || die "no vault at $VAULT_DIR - run '$SELF init' first"
+  load_config
+  parse_manifest
+  acquire_lock
+  cd "$VAULT_DIR"
+
+  # vault/plain and vault/secrets.* are fully regenerated below, so any
+  # uncommitted changes here are always safe to discard - and MUST be
+  # discarded before rebasing: a previous run that aborted after
+  # rebuild_plain_tier but before commit (e.g. a leak-scan refusal) would
+  # otherwise leave the tree dirty and make every subsequent `git rebase`
+  # fail, masking the real problem behind a confusing rebase error.
+  git checkout -q -- . 2>/dev/null || true
+
+  if git remote get-url origin >/dev/null 2>&1; then
+    info "fetching remote..."
+    if git fetch origin >/dev/null 2>&1; then
+      if git rev-parse --verify -q "origin/$CFG_BRANCH" >/dev/null; then
+        if ! git rebase "origin/$CFG_BRANCH" >/dev/null 2>&1; then
+          git rebase --abort >/dev/null 2>&1 || true
+          die "rebase against origin/$CFG_BRANCH failed - resolve manually in $VAULT_DIR and re-run"
+        fi
+      fi
+    else
+      warn "offline or fetch failed - continuing locally, will push next time"
+    fi
+  fi
+
+  info "rebuilding plain tier..."
+  rebuild_plain_tier
+
+  info "scanning for leaked secrets..."
+  leak_scan "$VAULT_DIR/vault/plain"
+
+  info "processing secret tier..."
+  local secret_list="$VAULT_DIR/.state/tmp/secret_files.$$"
+  register_cleanup "$secret_list"
+  secret_files | abs_list_to_home_relative > "$secret_list"
+  local nfiles
+  nfiles="$(wc -l < "$secret_list" | tr -d ' ')"
+
+  if [ "$nfiles" -gt 0 ]; then
+    local tar_tmp="$VAULT_DIR/.state/tmp/secrets.tar.$$"
+    register_cleanup "$tar_tmp"
+    tar_create_from_list "$tar_tmp" "$secret_list"
+    local new_hash old_hash
+    new_hash="$(openssl dgst -sha256 -r "$tar_tmp" | awk '{print $1}')"
+    old_hash="$(cat "$VAULT_DIR/.state/secrets.sha256" 2>/dev/null || true)"
+    if [ "$new_hash" = "$old_hash" ]; then
+      info "secret tier unchanged, skipping re-encryption"
+    else
+      info "secret tier changed, re-encrypting"
+      local backend; backend="$(detect_backend)"
+      local out_enc="$VAULT_DIR/vault/secrets.tar.gz.enc"
+      local out_meta="$VAULT_DIR/vault/secrets.meta"
+      if [ "$backend" = "gpg" ]; then
+        encrypt_secrets_gpg "$tar_tmp" "$out_enc" "$out_meta"
+      else
+        encrypt_secrets_openssl "$tar_tmp" "$out_enc" "$out_meta" "$CFG_PBKDF2_ITER"
+      fi
+      printf '%s\n' "$new_hash" > "$VAULT_DIR/.state/secrets.sha256"
+    fi
+    rm -f "$tar_tmp"
+  else
+    info "no secret-tier files configured"
+  fi
+  rm -f "$secret_list"
+
+  if git remote get-url origin >/dev/null 2>&1; then
+    local remote_url; remote_url="$(git remote get-url origin)"
+    if [ "$CFG_ALLOW_PUBLIC_REMOTE" != "yes" ] && remote_is_public "$remote_url"; then
+      die "remote '$remote_url' appears to be publicly readable - refusing to push. Make the repo private, or set ALLOW_PUBLIC_REMOTE=yes in config if you understand the risk (NOT recommended: this vault will contain your dotfiles and an encrypted secrets blob)."
+    fi
+  fi
+
+  git add -A
+  if git diff --cached --quiet; then
+    info "no changes to commit"
+  else
+    local host ts
+    host="$(hostname -s 2>/dev/null || hostname)"
+    ts="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    git commit -q -m "backup($host): $ts"
+    info "committed backup($host): $ts"
+    if [ "$no_push" != "yes" ] && [ "$CFG_AUTO_PUSH" = "yes" ] && git remote get-url origin >/dev/null 2>&1; then
+      info "pushing..."
+      git push origin "HEAD:$CFG_BRANCH" || die "push failed"
+    fi
+  fi
+  info "backup complete."
+  return 0
+}
+
+cmd_status() {
+  [ -d "$VAULT_DIR" ] || die "no vault at $VAULT_DIR"
+  load_config
+  parse_manifest
+  ensure_state_dir
+  cd "$VAULT_DIR"
+
+  info "plain tier drift vs \$HOME:"
+  local f rel live vaulted differences=0
+  while IFS= read -r f; do
+    [ -z "$f" ] && continue
+    rel="$(rel_to_home "$f")" || continue
+    vaulted="$VAULT_DIR/vault/plain/$rel"
+    if [ ! -f "$vaulted" ]; then
+      echo "  new: $rel"; differences=$((differences+1))
+    elif ! cmp -s "$f" "$vaulted"; then
+      echo "  changed: $rel"; differences=$((differences+1))
+    fi
+  done < <(plain_files)
+  [ "$differences" -eq 0 ] && echo "  (none)"
+
+  local secret_list="$VAULT_DIR/.state/tmp/status_secrets.$$"
+  register_cleanup "$secret_list"
+  secret_files | abs_list_to_home_relative > "$secret_list"
+  if [ -s "$secret_list" ]; then
+    local tar_tmp="$VAULT_DIR/.state/tmp/status_secrets.tar.$$"
+    register_cleanup "$tar_tmp"
+    tar_create_from_list "$tar_tmp" "$secret_list"
+    local new_hash old_hash
+    new_hash="$(openssl dgst -sha256 -r "$tar_tmp" | awk '{print $1}')"
+    old_hash="$(cat "$VAULT_DIR/.state/secrets.sha256" 2>/dev/null || true)"
+    if [ "$new_hash" = "$old_hash" ]; then
+      info "secret tier: unchanged"
+    else
+      info "secret tier: changed"
+    fi
+    rm -f "$tar_tmp"
+  fi
+  rm -f "$secret_list"
+
+  if git remote get-url origin >/dev/null 2>&1; then
+    git fetch origin >/dev/null 2>&1 || warn "could not fetch (offline?)"
+    local ahead behind
+    ahead="$(git rev-list --count "origin/$CFG_BRANCH..HEAD" 2>/dev/null || echo '?')"
+    behind="$(git rev-list --count "HEAD..origin/$CFG_BRANCH" 2>/dev/null || echo '?')"
+    info "git: $ahead ahead, $behind behind origin/$CFG_BRANCH"
+  else
+    info "git: no remote configured"
+  fi
+  return 0
+}
+
+# print a labeled file list, capped at $cap entries with a "+N more" tail
+# (cap=0 means unlimited - used for --dry-run, where seeing everything matters).
+print_plan_list() {
+  local label="$1" cap="$2"; shift 2
+  local items=()
+  local a
+  for a in "$@"; do [ -n "$a" ] && items+=("$a"); done
+  local n=${#items[@]}
+  echo "  $label: $n"
+  local show=$n i
+  if [ "$cap" -gt 0 ] && [ "$n" -gt "$cap" ]; then show=$cap; fi
+  i=0
+  while [ $i -lt $show ]; do
+    echo "    ${items[$i]}"
+    i=$((i+1))
+  done
+  [ "$n" -gt "$show" ] && echo "    ... and $((n - show)) more"
+  return 0
+}
+
+cmd_verify() {
+  [ -d "$VAULT_DIR" ] || die "no vault at $VAULT_DIR"
+  load_config
+  local enc="$VAULT_DIR/vault/secrets.tar.gz.enc"
+  local meta="$VAULT_DIR/vault/secrets.meta"
+  [ -f "$enc" ] || { info "no secret tier present"; return 0; }
+  [ -f "$meta" ] || die "secrets.meta missing"
+
+  local backend; backend="$(get_meta "$meta" backend)"
+  ensure_state_dir
+  local out_tar="$VAULT_DIR/.state/tmp/verify.$$.tar.gz"
+  register_cleanup "$out_tar"
+  if [ "$backend" = "gpg" ]; then
+    decrypt_secrets_gpg "$enc" "$out_tar"
+  else
+    decrypt_secrets_openssl "$enc" "$meta" "$out_tar"
+  fi
+  local count
+  count="$(tar -tzf "$out_tar" | wc -l | tr -d ' ')"
+  rm -f "$out_tar"
+  info "blob OK, $count files"
+  return 0
+}
+
+cmd_restore() {
+  local dry_run="no" force="no" only="" from=""
+  local args=("$@")
+  local i=0 n=${#args[@]}
+  while [ $i -lt $n ]; do
+    case "${args[$i]}" in
+      --dir) i=$((i+2)) ;;
+      --dry-run) dry_run="yes"; i=$((i+1)) ;;
+      --force) force="yes"; i=$((i+1)) ;;
+      --only) only="${args[$((i+1))]}"; i=$((i+2)) ;;
+      --from) from="${args[$((i+1))]}"; i=$((i+2)) ;;
+      *) die "restore: unknown argument ${args[$i]}" ;;
+    esac
+  done
+
+  if [ -n "$from" ]; then
+    [ -e "$VAULT_DIR" ] && [ "$(ls -A "$VAULT_DIR" 2>/dev/null)" ] && die "vault directory already exists and is non-empty: $VAULT_DIR"
+    info "cloning vault from $from"
+    clone_vault "$from" "$VAULT_DIR"
+    ensure_gitignore
+  fi
+
+  [ -d "$VAULT_DIR" ] || die "no vault at $VAULT_DIR"
+  load_config
+  parse_manifest
+  ensure_state_dir
+
+  if [ -z "$from" ] && git -C "$VAULT_DIR" remote get-url origin >/dev/null 2>&1; then
+    if git -C "$VAULT_DIR" fetch origin >/dev/null 2>&1; then
+      if git -C "$VAULT_DIR" rev-parse --verify -q "origin/$CFG_BRANCH" >/dev/null; then
+        local behind
+        behind="$(git -C "$VAULT_DIR" rev-list --count "HEAD..origin/$CFG_BRANCH" 2>/dev/null || echo 0)"
+        [ "$behind" -gt 0 ] 2>/dev/null && warn "this vault clone is $behind commit(s) behind origin/$CFG_BRANCH - you may be about to restore stale data. Run 'git -C $VAULT_DIR pull --ff-only' first if unsure."
+      fi
+    else
+      warn "could not fetch origin (offline?) - restoring from the local clone as-is"
+    fi
+  fi
+
+  local do_plain="yes" do_secrets="yes"
+  case "$only" in
+    plain) do_secrets="no" ;;
+    secrets) do_plain="no" ;;
+    "") : ;;
+    *) die "restore: --only must be 'plain' or 'secrets'" ;;
+  esac
+
+  local ts backup_dir
+  ts="$(date -u +%Y%m%dT%H%M%SZ)"
+  backup_dir="$VAULT_DIR/.state/restore-backup-$ts"
+
+  info "restore plan:"
+  local plan_new=() plan_overwrite=()
+  if [ "$do_plain" = "yes" ]; then
+    local f rel dest
+    while IFS= read -r f; do
+      rel="${f#"$VAULT_DIR"/vault/plain/}"
+      dest="$HOME/$rel"
+      if [ -e "$dest" ]; then plan_overwrite+=("$rel"); else plan_new+=("$rel"); fi
+    done < <(find "$VAULT_DIR/vault/plain" -type f 2>/dev/null)
+  fi
+  local out_tar="$VAULT_DIR/.state/tmp/restore.$$.tar.gz"
+  register_cleanup "$out_tar"
+  local secret_manifest=""
+  if [ "$do_secrets" = "yes" ] && [ -f "$VAULT_DIR/vault/secrets.tar.gz.enc" ]; then
+    local meta="$VAULT_DIR/vault/secrets.meta"
+    local backend; backend="$(get_meta "$meta" backend)"
+    if [ "$backend" = "gpg" ]; then
+      decrypt_secrets_gpg "$VAULT_DIR/vault/secrets.tar.gz.enc" "$out_tar"
+    else
+      decrypt_secrets_openssl "$VAULT_DIR/vault/secrets.tar.gz.enc" "$meta" "$out_tar"
+    fi
+    secret_manifest="$(tar -tzf "$out_tar")"
+    local rel dest
+    while IFS= read -r rel; do
+      [ -z "$rel" ] && continue
+      dest="$HOME/$rel"
+      if [ -e "$dest" ]; then plan_overwrite+=("$rel (secret)"); else plan_new+=("$rel (secret)"); fi
+    done <<< "$secret_manifest"
+  fi
+
+  local plan_cap=40
+  [ "$dry_run" = "yes" ] && plan_cap=0
+  print_plan_list "new files" "$plan_cap" "${plan_new[@]:-}"
+  print_plan_list "overwritten files (backed up first)" "$plan_cap" "${plan_overwrite[@]:-}"
+
+  if [ "$dry_run" = "yes" ]; then
+    info "dry run - no files written"
+    rm -f "$out_tar"
+    return 0
+  fi
+
+  if [ "$force" != "yes" ]; then
+    confirm "Proceed with restore into $HOME?" || { info "aborted"; rm -f "$out_tar"; return 1; }
+  fi
+
+  mkdir -p "$backup_dir"
+  local made_backup="no"
+
+  if [ "$do_plain" = "yes" ]; then
+    local f rel dest
+    while IFS= read -r f; do
+      rel="${f#"$VAULT_DIR"/vault/plain/}"
+      dest="$HOME/$rel"
+      if [ -e "$dest" ] && ! cmp -s "$f" "$dest"; then
+        mkdir -p "$(dirname "$backup_dir/$rel")"
+        cp -p "$dest" "$backup_dir/$rel"
+        made_backup="yes"
+      fi
+      mkdir -p "$(dirname "$dest")"
+      cp -p "$f" "$dest"
+    done < <(find "$VAULT_DIR/vault/plain" -type f 2>/dev/null)
+  fi
+
+  if [ "$do_secrets" = "yes" ] && [ -f "$out_tar" ]; then
+    local rel dest
+    while IFS= read -r rel; do
+      [ -z "$rel" ] && continue
+      dest="$HOME/$rel"
+      if [ -e "$dest" ]; then
+        mkdir -p "$(dirname "$backup_dir/$rel")"
+        cp -p "$dest" "$backup_dir/$rel" 2>/dev/null || true
+        made_backup="yes"
+      fi
+    done <<< "$secret_manifest"
+    ( umask 077 && tar -xpf "$out_tar" -C "$HOME" )
+    rm -f "$out_tar"
+
+    [ -d "$HOME/.ssh" ] && chmod 700 "$HOME/.ssh"
+    if [ -d "$HOME/.ssh" ]; then
+      find "$HOME/.ssh" -type f ! -name '*.pub' ! -name 'config' ! -name 'known_hosts' ! -name 'authorized_keys' -exec chmod 600 {} \;
+      [ -f "$HOME/.ssh/config" ] && chmod 600 "$HOME/.ssh/config"
+      find "$HOME/.ssh" -type f -name '*.pub' -exec chmod 644 {} \;
+    fi
+  fi
+
+  [ "$made_backup" = "yes" ] && info "pre-existing files that were overwritten are saved in $backup_dir" || rmdir "$backup_dir" 2>/dev/null || true
+
+  info "restore complete. Next steps:"
+  echo "  - exec \$SHELL   # reload shell config"
+  echo "  - ssh-add        # if you restored ssh keys"
+  echo "  - if this vault was cloned via HTTPS+PAT, switch its remote to SSH now that your keys are in place:"
+  echo "      cd $VAULT_DIR && git remote set-url origin git@github.com:you/your-vault.git"
+  return 0
+}
+
+cmd_pass() {
+  local sub="${1:-}"
+  case "$sub" in
+    set)
+      if [ "$UNAME" != "Darwin" ]; then
+        info "on Linux, use 'secret-tool store --label=dotvault-vault dotvault vault' (libsecret) or export DOTVAULT_PASSPHRASE for headless automation, and set PASSPHRASE_CMD in config accordingly."
+        return 0
+      fi
+      local pass pass2
+      read -r -s -p "Vault passphrase: " pass; echo
+      read -r -s -p "Confirm: " pass2; echo
+      [ "$pass" = "$pass2" ] || die "passphrases did not match"
+      security add-generic-password -U -s dot-vault -a "$USER" -w "$pass"
+      unset pass pass2
+      info "stored in macOS Keychain (service: dot-vault)"
+      ;;
+    test)
+      if [ "$UNAME" != "Darwin" ]; then
+        [ -n "${DOTVAULT_PASSPHRASE:-}" ] && info "DOTVAULT_PASSPHRASE is set" || info "no passphrase source configured"
+        return 0
+      fi
+      if security find-generic-password -s dot-vault -w >/dev/null 2>&1; then
+        info "Keychain entry found for service 'dot-vault'"
+      else
+        warn "no Keychain entry found - run '$SELF pass set'"
+      fi
+      ;;
+    *) die "usage: $SELF pass set|test" ;;
+  esac
+  return 0
+}
+
+launchd_plist_path() {
+  printf '%s\n' "$HOME/Library/LaunchAgents/com.dotvault.backup.plist"
+}
+
+cmd_schedule() {
+  local sub="${1:-}"
+  shift || true
+  local print_only="no"
+  local args=("$@")
+  local i=0 n=${#args[@]}
+  while [ $i -lt $n ]; do
+    case "${args[$i]}" in
+      --dir) i=$((i+2)) ;;
+      --print) print_only="yes"; i=$((i+1)) ;;
+      *) die "schedule: unknown argument ${args[$i]}" ;;
+    esac
+  done
+  load_config
+  case "$sub" in
+    install)
+      if [ "$UNAME" = "Darwin" ]; then
+        local plist; plist="$(launchd_plist_path)"
+        local plist_content
+        plist_content="$(cat <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.dotvault.backup</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>$(command -v bash)</string>
+    <string>$(cd "$(dirname "$0")" && pwd)/$SELF</string>
+    <string>backup</string>
+    <string>--dir</string>
+    <string>$VAULT_DIR</string>
+    <string>--quiet</string>
+  </array>
+  <key>StartCalendarInterval</key>
+  <dict>
+    <key>Hour</key><integer>$CFG_SCHEDULE_HOUR</integer>
+    <key>Minute</key><integer>$CFG_SCHEDULE_MINUTE</integer>
+  </dict>
+  <key>StandardOutPath</key><string>$VAULT_DIR/.state/log/backup.log</string>
+  <key>StandardErrorPath</key><string>$VAULT_DIR/.state/log/backup.err.log</string>
+</dict>
+</plist>
+EOF
+)"
+        if [ "$print_only" = "yes" ]; then
+          printf '%s\n' "$plist_content"
+          info "(--print: nothing installed, would write to $plist)"
+          return 0
+        fi
+        mkdir -p "$(dirname "$plist")" "$VAULT_DIR/.state/log"
+        printf '%s\n' "$plist_content" > "$plist"
+        launchctl unload "$plist" >/dev/null 2>&1 || true
+        launchctl load "$plist"
+        info "launchd agent installed: $plist"
+      else
+        local script_path; script_path="$(cd "$(dirname "$0")" && pwd)/$SELF"
+        local cron_line="$CFG_SCHEDULE_MINUTE $CFG_SCHEDULE_HOUR * * * $script_path backup --dir $VAULT_DIR --quiet >> $VAULT_DIR/.state/log/backup.log 2>&1 # dotvault"
+        if [ "$print_only" = "yes" ]; then
+          printf '%s\n' "$cron_line"
+          info "(--print: nothing installed)"
+          return 0
+        fi
+        mkdir -p "$VAULT_DIR/.state/log"
+        ( crontab -l 2>/dev/null | grep -v '# dotvault' ; echo "$cron_line" ) | crontab -
+        info "crontab entry installed"
+      fi
+      ;;
+    uninstall)
+      if [ "$UNAME" = "Darwin" ]; then
+        local plist; plist="$(launchd_plist_path)"
+        launchctl unload "$plist" >/dev/null 2>&1 || true
+        rm -f "$plist"
+        info "launchd agent removed"
+      else
+        ( crontab -l 2>/dev/null | grep -v '# dotvault' ) | crontab - 2>/dev/null || true
+        info "crontab entry removed"
+      fi
+      ;;
+    status)
+      if [ "$UNAME" = "Darwin" ]; then
+        local plist; plist="$(launchd_plist_path)"
+        if [ -f "$plist" ]; then
+          info "installed: $plist"
+          launchctl list | grep com.dotvault.backup || warn "not currently loaded"
+        else
+          info "not installed"
+        fi
+      else
+        if crontab -l 2>/dev/null | grep -q '# dotvault'; then
+          info "installed:"
+          crontab -l 2>/dev/null | grep '# dotvault'
+        else
+          info "not installed"
+        fi
+      fi
+      ;;
+    *) die "usage: $SELF schedule install|uninstall|status" ;;
+  esac
+  return 0
+}
+
+usage() {
+  cat <<EOF
+dotvault v$VERSION - zero-dependency dotfile & SSH-key backup/restore
+
+Usage: $SELF <command> [options]
+
+Commands:
+  init [--dir D] [--remote URL] [--from URL] [--yes]
+  backup [--dir D] [--no-push] [--quiet]
+  restore [--dir D] [--from URL] [--dry-run] [--force] [--only plain|secrets]
+  status [--dir D]
+  verify [--dir D]
+  pass set|test
+  schedule install|uninstall|status [--dir D]
+
+Vault location: --dir flag > \$DOTVAULT_DIR env > ~/.dotvault
+EOF
+}
+
+check_base_deps() {
+  local c
+  for c in git tar gzip openssl grep find sed; do
+    require_cmd "$c"
+  done
+}
+
+main() {
+  local cmd="${1:-}"
+  [ -n "$cmd" ] && shift || true
+  VAULT_DIR="$(resolve_vault_dir "$@")"
+  trap 'run_cleanup; release_lock' EXIT INT TERM
+
+  case "$cmd" in
+    -h|--help|help|""|version|--version) : ;;
+    *) check_base_deps ;;
+  esac
+
+  case "$cmd" in
+    init) cmd_init "$@" ;;
+    backup) cmd_backup "$@" ;;
+    restore) cmd_restore "$@" ;;
+    status) cmd_status "$@" ;;
+    verify) cmd_verify "$@" ;;
+    pass) cmd_pass "$@" ;;
+    schedule) cmd_schedule "$@" ;;
+    -h|--help|help|"") usage ;;
+    version|--version) echo "$VERSION" ;;
+    *) die "unknown command: $cmd (see '$SELF help')" ;;
+  esac
+}
+
+main "$@"
