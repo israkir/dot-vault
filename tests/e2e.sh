@@ -375,34 +375,34 @@ EOF
 }
 
 # ---------------------------------------------------------------------------
-# 8: public-remote guard correctness. A PATH-shim `git` records the exact
-#    URL passed to `ls-remote` so we can assert it's always the anonymous
-#    https form - never authenticated SSH - for ssh-alias and ssh:// URLs
-#    (this is the drill that caught bug B). Unparseable/non-forge URLs must
-#    not trigger a probe at all (fail-open, not fail-blind).
+# 8: public-remote guard correctness. A PATH-shim `curl` records the probed
+#    info/refs URL so we can assert it's always anonymous https - never
+#    authenticated SSH - for ssh-alias and ssh:// URLs. Non-forge URLs must
+#    not trigger a probe (fail-open). Also asserts HTTP 401≠public, 200=public.
 # ---------------------------------------------------------------------------
 scenario_8() {
   local sbox; sbox="$(new_sandbox)"
-  local logfile="$sbox/lsremote.log"
+  local logfile="$sbox/probe.log"
   local bindir="$sbox/bin"
   mkdir -p "$bindir"
-  local realgit; realgit="$(command -v git)"
-  cat > "$bindir/git" <<EOF
+  # remote_is_public prefers curl against info/refs - mock it and record the URL.
+  cat > "$bindir/curl" <<EOF
 #!/bin/bash
-# remote_is_public calls "git -c credential.helper= ls-remote <url>", so
-# ls-remote is NOT \$1 - scan all args, not just the first.
+echo "\$@" >> "$logfile"
+# Pretend every repo is private (HTTP 401) unless the URL path contains Hello-World.
+code=401
 for a in "\$@"; do
-  if [ "\$a" = "ls-remote" ]; then
-    echo "\$@" >> "$logfile"
-    exit 1
-  fi
+  case "\$a" in
+    *Hello-World*) code=200 ;;
+  esac
 done
-exec "$realgit" "\$@"
+printf '%s' "\$code"
+exit 0
 EOF
-  chmod +x "$bindir/git"
+  chmod +x "$bindir/curl"
 
   local fn_src
-  fn_src="$(sed -n '/^remote_is_public()/,/^}/p' "$DOTVAULT")"
+  fn_src="$(sed -n '/^anon_https_readable()/,/^die_public_remote()/p' "$DOTVAULT" | sed '$d')"
   cat > "$sbox/probe.sh" <<EOF
 warn() { :; }
 $fn_src
@@ -410,23 +410,34 @@ remote_is_public "\$1"
 EOF
 
   PATH="$bindir:$PATH" /bin/bash "$sbox/probe.sh" "git@github.com-work:israkir/dot-vault.git" >/dev/null 2>&1
-  grep -q "https://github.com/israkir/dot-vault.git" "$logfile" || fail_scenario "scp-style host-alias URL did not probe the anonymous https form"
+  grep -q "https://github.com/israkir/dot-vault.git/info/refs" "$logfile" || fail_scenario "scp-style host-alias URL did not probe the anonymous https info/refs form"
   grep -q "@github.com-work" "$logfile" && fail_scenario "probe used the authenticated ssh-alias form instead of https"
 
   : > "$logfile"
   PATH="$bindir:$PATH" /bin/bash "$sbox/probe.sh" "ssh://git@github.com/israkir/dot-vault.git" >/dev/null 2>&1
-  grep -q "https://github.com/israkir/dot-vault.git" "$logfile" || fail_scenario "ssh:// URL did not probe the anonymous https form"
+  grep -q "https://github.com/israkir/dot-vault.git/info/refs" "$logfile" || fail_scenario "ssh:// URL did not probe the anonymous https info/refs form"
 
   : > "$logfile"
   PATH="$bindir:$PATH" /bin/bash "$sbox/probe.sh" "/some/local/bare.git" >/dev/null 2>&1
-  [ -s "$logfile" ] && fail_scenario "non-forge local path should never trigger an ls-remote probe"
+  [ -s "$logfile" ] && fail_scenario "non-forge local path should never trigger an anon probe"
 
   : > "$logfile"
   PATH="$bindir:$PATH" /bin/bash "$sbox/probe.sh" "git@example.com:owner/repo.git" >/dev/null 2>&1
-  [ -s "$logfile" ] && fail_scenario "unrelated host should never trigger an ls-remote probe"
+  [ -s "$logfile" ] && fail_scenario "unrelated host should never trigger an anon probe"
+
+  # Private (mocked 401) must not be treated as public
+  if PATH="$bindir:$PATH" /bin/bash "$sbox/probe.sh" "git@github.com:israkir/my-dotvault.git"; then
+    fail_scenario "HTTP 401 private repo was incorrectly treated as public"
+  fi
+
+  # Public (mocked 200 for Hello-World) must be detected
+  if ! PATH="$bindir:$PATH" /bin/bash "$sbox/probe.sh" "https://github.com/octocat/Hello-World.git"; then
+    fail_scenario "HTTP 200 public repo was not detected as public"
+  fi
 
   if [ "${RUN_NETWORK_TESTS:-0}" = "1" ]; then
-    if /bin/bash "$sbox/probe.sh" "https://github.com/octocat/Hello-World.git"; then
+    # Real network: use system curl, not the mock
+    if PATH="/usr/bin:/bin:/usr/local/bin:$PATH" /bin/bash "$sbox/probe.sh" "https://github.com/octocat/Hello-World.git"; then
       :
     else
       fail_scenario "known-public repo was not detected as public over real network"

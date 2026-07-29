@@ -21,6 +21,37 @@ warn() { printf '\033[1;33m!!\033[0m %s\n' "$*" >&2; }
 err()  { printf '\033[1;31mERROR:\033[0m %s\n' "$*" >&2; }
 die()  { err "$*"; exit 1; }
 
+die_vault_exists() {
+  local context="${1:-init}"
+  err "vault directory already exists and is non-empty: $VAULT_DIR"
+  echo "  This is normal if you've already run '$SELF init' on this machine." >&2
+  echo "  Options:" >&2
+  case "$context" in
+    init)
+      echo "    - use the existing vault:  $SELF status   or   $SELF backup" >&2
+      echo "    - start fresh (DESTROYS local vault data):  rm -rf \"$VAULT_DIR\"" >&2
+      echo "      then re-run:  $SELF init ..." >&2
+      echo "    - use a different location:  $SELF init --dir /path/to/other" >&2
+      echo "    - clone a remote vault instead:  $SELF init --from <url>" >&2
+      ;;
+    restore)
+      echo "    - restore from the existing vault:  $SELF restore" >&2
+      echo "    - clone into a different location:  $SELF restore --dir /path/to/other --from <url>" >&2
+      echo "    - replace it (DESTROYS local vault data):  rm -rf \"$VAULT_DIR\"" >&2
+      echo "      then re-run:  $SELF restore --from <url>" >&2
+      ;;
+  esac
+  exit 1
+}
+
+die_no_vault() {
+  err "no vault at $VAULT_DIR"
+  echo "  Create one:   $SELF init --remote <private-repo-url>" >&2
+  echo "  Or clone one: $SELF init --from <url>   (or: $SELF restore --from <url>)" >&2
+  echo "  Or point elsewhere with --dir /path or \$DOTVAULT_DIR" >&2
+  exit 1
+}
+
 confirm() {
   # confirm "prompt" -> 0 if yes
   local prompt="$1"
@@ -98,7 +129,12 @@ acquire_lock() {
   ensure_state_dir
   LOCK_DIR="$VAULT_DIR/.state/lock"
   if ! mkdir "$LOCK_DIR" 2>/dev/null; then
-    die "another dotvault operation appears to be running (lock: $LOCK_DIR). If you're sure it's stale, remove it manually."
+    err "another $SELF operation appears to be running (lock: $LOCK_DIR)"
+    echo "  If a previous run was interrupted (Ctrl+C, crash), the lock may be stale." >&2
+    echo "  Only remove it if no other $SELF process is running:" >&2
+    echo "    rmdir \"$LOCK_DIR\"" >&2
+    echo "  then re-run your command." >&2
+    exit 1
   fi
 }
 
@@ -353,13 +389,27 @@ get_passphrase() {
       return 0
     fi
     warn "PASSPHRASE_CMD produced no output, falling back"
+    warn "  (on macOS, try: $SELF pass set   — or check PASSPHRASE_CMD in $VAULT_DIR/config)"
   fi
   if [ -n "${DOTVAULT_PASSPHRASE:-}" ]; then
     printf '%s' "$DOTVAULT_PASSPHRASE"
     return 0
   fi
   if [ ! -t 0 ]; then
-    die "no passphrase available (PASSPHRASE_CMD unset, DOTVAULT_PASSPHRASE unset, and stdin is not a terminal)"
+    err "no passphrase available (non-interactive; PASSPHRASE_CMD empty and DOTVAULT_PASSPHRASE unset)"
+    echo "  Scheduled/CI runs need a passphrase source. Options:" >&2
+    if [ "$UNAME" = "Darwin" ]; then
+      echo "    - store one in Keychain:  $SELF pass set" >&2
+      echo "      (default PASSPHRASE_CMD reads service 'dot-vault')" >&2
+    else
+      echo "    - set PASSPHRASE_CMD in $VAULT_DIR/config (e.g. secret-tool / pass)" >&2
+    fi
+    echo "    - or export DOTVAULT_PASSPHRASE for this process (avoid leaving it in shell history)" >&2
+    exit 1
+  fi
+  if [ "$confirm_new" = "yes" ]; then
+    info "Choose a passphrase to encrypt the secret tier (SSH keys / [secret] paths)." >&2
+    warn "If you forget it, encrypted secrets are unrecoverable - keep a copy in a password manager." >&2
   fi
   read -r -s -p "Vault passphrase: " pass
   printf '\n' >&2
@@ -555,6 +605,38 @@ get_meta() {
 # public-remote guard
 # ---------------------------------------------------------------------------
 
+# True anonymous readability check for a forge https://host/owner/repo.git URL.
+# Prefer curl against the git info/refs endpoint - it never consults git's
+# credential helpers / macOS Keychain (which caused private repos to look
+# public). 200 = world-readable; 401/403/404 = not.
+# Falls back to an isolated git ls-remote if curl is missing.
+anon_https_readable() {
+  local https_url="$1"
+  local code tmp rc=0
+
+  if command -v curl >/dev/null 2>&1; then
+    # -q ignores ~/.curlrc (could inject auth). No --netrc.
+    code="$(curl -q -sS -o /dev/null -w '%{http_code}' \
+      --connect-timeout 5 --max-time 20 \
+      -A 'git/dotvault-anon-check' \
+      "${https_url}/info/refs?service=git-upload-pack" 2>/dev/null)" || return 1
+    [ "$code" = "200" ]
+    return $?
+  fi
+
+  tmp="$(mktemp -d "${TMPDIR:-/tmp}/dotvault-anon.XXXXXX")" || return 1
+  : >"$tmp/gitconfig"
+  mkdir -p "$tmp/empty"
+  HOME="$tmp" \
+    GIT_CONFIG_GLOBAL="$tmp/gitconfig" \
+    GIT_CONFIG_SYSTEM="$tmp/gitconfig" \
+    GIT_CONFIG_NOSYSTEM=1 \
+    GIT_TERMINAL_PROMPT=0 \
+    git -C "$tmp/empty" -c credential.helper= ls-remote "$https_url" >/dev/null 2>&1 || rc=$?
+  rm -rf "$tmp"
+  return "$rc"
+}
+
 # Best-effort: figure out if a remote is one of the big forges and, if so,
 # whether it's anonymously readable there. Handles plain https/http, ssh://,
 # and scp-style (incl. multi-identity host aliases like
@@ -602,11 +684,146 @@ remote_is_public() {
 
   path="${path%.git}.git"
   https_url="https://$forge/$path"
+  PUBLIC_PROBE_URL="$https_url"
 
-  if GIT_TERMINAL_PROMPT=0 git -c credential.helper= ls-remote "$https_url" >/dev/null 2>&1; then
+  if anon_https_readable "$https_url"; then
     return 0
   fi
   return 1
+}
+
+die_public_remote() {
+  local remote_url="$1"
+  local https_url="$2"
+  err "remote appears to be publicly readable - refusing to push:"
+  echo "  origin:  $remote_url" >&2
+  echo "  probed:  $https_url  (anonymous HTTP, no credentials)" >&2
+  echo "  Fix: make the repo Private on the host (GitHub → Settings → Change visibility)." >&2
+  echo "  Then re-run:  $SELF backup" >&2
+  echo "  Confirm while logged out / private window: the probed URL should 404." >&2
+  echo "  Last resort only: ALLOW_PUBLIC_REMOTE=yes in $VAULT_DIR/config (NOT recommended)." >&2
+  exit 1
+}
+
+# ---------------------------------------------------------------------------
+# remote onboarding helpers
+# ---------------------------------------------------------------------------
+
+# Docs placeholders people accidentally paste as a real remote (e.g. you/my-dotvault).
+is_placeholder_remote() {
+  local url="$1"
+  case "$url" in
+    *'<'*|*'YOUR_GITHUB'*|*'YOUR_USER'*|*'your-username'*|*'USERNAME'*) return 0 ;;
+    *':you/'*|*'/you/'*|*':you.git'|*'example.com'*) return 0 ;;
+  esac
+  return 1
+}
+
+die_placeholder_remote() {
+  local url="$1"
+  err "remote looks like a documentation placeholder, not your repo: $url"
+  echo "  Replace 'you' / YOUR_GITHUB_USER with your real GitHub (or GitLab) username." >&2
+  echo "  Example:  git@github.com:alice/dotvault.git" >&2
+  echo "  Create an empty PRIVATE repo first, then pass its SSH URL to --remote" >&2
+  echo "  (or run '$SELF init' with no --remote for an interactive setup)." >&2
+  if [ -d "$VAULT_DIR/.git" ] 2>/dev/null; then
+    echo "  If this vault already points at a bad remote, fix it with:" >&2
+    echo "    cd \"$VAULT_DIR\" && git remote set-url origin git@github.com:YOUR_GITHUB_USER/dotvault.git" >&2
+    echo "    # also set REMOTE=... in $VAULT_DIR/config to match" >&2
+  fi
+  exit 1
+}
+
+guess_git_host_user() {
+  local user=""
+  if command -v gh >/dev/null 2>&1; then
+    user="$(gh api user --jq .login 2>/dev/null || true)"
+  fi
+  if [ -z "$user" ]; then
+    user="$(git config --global github.user 2>/dev/null || true)"
+  fi
+  printf '%s' "$user"
+}
+
+# Resolve --remote for init: reject placeholders, optionally create via gh, or prompt.
+# Sets RESOLVED_REMOTE (may be empty for local-only). Uses caller's `yes` (bash dynamic scope).
+resolve_init_remote() {
+  local remote="$1"
+  local user suggested reply repo_name ssh_url
+  RESOLVED_REMOTE=""
+
+  if [ -n "$remote" ]; then
+    is_placeholder_remote "$remote" && die_placeholder_remote "$remote"
+    RESOLVED_REMOTE="$remote"
+    return 0
+  fi
+
+  if [ "$yes" = "yes" ] || [ ! -t 0 ]; then
+    info "no --remote given; vault will be local-only until you set one"
+    return 0
+  fi
+
+  info "Your vault data goes in a SEPARATE private git repo (not the public dot-vault tool repo)."
+  info "Create an empty PRIVATE repo (no README / license / gitignore), then use its SSH URL."
+
+  user="$(guess_git_host_user)"
+  if [ -n "$user" ]; then
+    suggested="git@github.com:${user}/dotvault.git"
+    info "Detected GitHub user '$user' - suggested remote: $suggested"
+  else
+    suggested="git@github.com:YOUR_GITHUB_USER/dotvault.git"
+    info "Could not detect your GitHub username (install/login 'gh' for a better default)."
+  fi
+
+  if command -v gh >/dev/null 2>&1 && [ -n "$user" ]; then
+    if confirm "Create a new private GitHub repo with 'gh' now?"; then
+      read -r -p "Repo name [dotvault]: " repo_name
+      [ -z "$repo_name" ] && repo_name="dotvault"
+      if gh repo create "$repo_name" --private --confirm >/dev/null 2>&1 || \
+         gh repo create "$repo_name" --private >/dev/null 2>&1; then
+        ssh_url="$(gh repo view "$repo_name" --json sshUrl -q .sshUrl 2>/dev/null || true)"
+        if [ -n "$ssh_url" ]; then
+          info "created $ssh_url"
+          RESOLVED_REMOTE="$ssh_url"
+          return 0
+        fi
+      else
+        warn "gh repo create failed - create the repo in the browser, then paste the SSH URL below."
+      fi
+    fi
+  else
+    info "In the browser: GitHub → New repository → Private → create (leave it empty)."
+  fi
+
+  while true; do
+    read -r -p "Vault remote SSH URL [$suggested]: " reply
+    [ -z "$reply" ] && reply="$suggested"
+    if is_placeholder_remote "$reply"; then
+      warn "that still looks like a placeholder - use your real username, not 'you' or YOUR_GITHUB_USER"
+      continue
+    fi
+    if [ -z "$reply" ]; then
+      warn "empty remote - continuing local-only (set later with: git -C \$VAULT_DIR remote add origin <url>)"
+      RESOLVED_REMOTE=""
+      return 0
+    fi
+    RESOLVED_REMOTE="$reply"
+    return 0
+  done
+}
+
+hint_push_remote_fix() {
+  local remote_url="$1"
+  if is_placeholder_remote "$remote_url"; then
+    echo "  That origin URL looks like a docs placeholder (e.g. owner 'you'), not your account." >&2
+    echo "  Fix it, then re-run backup:" >&2
+    echo "    cd \"$VAULT_DIR\" && git remote set-url origin git@github.com:YOUR_GITHUB_USER/dotvault.git" >&2
+    echo "    # update REMOTE= in $VAULT_DIR/config to the same URL" >&2
+    return 0
+  fi
+  echo "  Check network, that the remote exists and is private, and that your SSH/HTTPS auth works:" >&2
+  echo "    cd \"$VAULT_DIR\" && git remote -v && git push origin \"HEAD:$CFG_BRANCH\"" >&2
+  echo "  Local commit is saved; fix auth and re-run '$SELF backup' (or push manually)." >&2
 }
 
 # ---------------------------------------------------------------------------
@@ -628,10 +845,11 @@ cmd_init() {
   done
 
   if [ -e "$VAULT_DIR" ] && [ "$(ls -A "$VAULT_DIR" 2>/dev/null)" ]; then
-    die "vault directory already exists and is non-empty: $VAULT_DIR"
+    die_vault_exists init
   fi
 
   if [ -n "$from" ]; then
+    is_placeholder_remote "$from" && die_placeholder_remote "$from"
     info "cloning existing vault from $from"
     clone_vault "$from" "$VAULT_DIR"
     ensure_state_dir
@@ -640,6 +858,9 @@ cmd_init() {
     info "run '$SELF restore' when you're ready to apply it to this machine."
     return 0
   fi
+
+  resolve_init_remote "$remote"
+  remote="$RESOLVED_REMOTE"
 
   info "creating new vault at $VAULT_DIR"
   mkdir -p "$VAULT_DIR/vault/plain"
@@ -695,12 +916,34 @@ cmd_init() {
   if [ -n "$remote" ]; then
     git remote add origin "$remote"
     info "remote 'origin' set to $remote (nothing pushed yet - run '$SELF backup' when ready)"
+    info "Make sure that private repo already exists and is empty on the host."
+  else
+    info "no remote configured - backups stay local until you add one:"
+    info "  cd $VAULT_DIR && git remote add origin git@github.com:YOUR_GITHUB_USER/dotvault.git"
+    info "  # set REMOTE= to the same URL in $VAULT_DIR/config"
   fi
 
   info "manifest generated at $VAULT_DIR/manifest - review it before your first backup:"
-  info "  ${#plain_found[@]} plain files found, ${#secret_found[@]} secret paths found"
+  if [ ${#plain_found[@]} -gt 0 ]; then
+    info "  plain (${#plain_found[@]}):"
+    for c in "${plain_found[@]}"; do log "    $c"; done
+  else
+    info "  plain: (none found)"
+  fi
+  if [ ${#secret_found[@]} -gt 0 ]; then
+    info "  secret (${#secret_found[@]}):"
+    for c in "${secret_found[@]}"; do log "    $c"; done
+  else
+    info "  secret: (none found)"
+  fi
+  if [ ${#secret_caution[@]} -gt 0 ]; then
+    info "  caution (present on disk, NOT backed up until you uncomment them in the manifest):"
+    for c in "${secret_caution[@]}"; do log "    $c"; done
+  fi
 
   if [ "$yes" != "yes" ] && [ "$UNAME" = "Darwin" ] && [ -t 0 ]; then
+    info "A passphrase is required to encrypt the secret tier (e.g. .ssh/). Plain files are stored readable."
+    info "You can skip Keychain setup now and enter it on first backup, or store it for automatic use."
     if confirm "Store your vault passphrase in the macOS Keychain now?"; then
       cmd_pass set
     fi
@@ -759,7 +1002,7 @@ cmd_backup() {
   done
   [ "$quiet" = "yes" ] && QUIET="yes"
 
-  [ -d "$VAULT_DIR" ] || die "no vault at $VAULT_DIR - run '$SELF init' first"
+  [ -d "$VAULT_DIR" ] || die_no_vault
   load_config
   parse_manifest
   acquire_lock
@@ -830,7 +1073,7 @@ cmd_backup() {
   if git remote get-url origin >/dev/null 2>&1; then
     local remote_url; remote_url="$(git remote get-url origin)"
     if [ "$CFG_ALLOW_PUBLIC_REMOTE" != "yes" ] && remote_is_public "$remote_url"; then
-      die "remote '$remote_url' appears to be publicly readable - refusing to push. Make the repo private, or set ALLOW_PUBLIC_REMOTE=yes in config if you understand the risk (NOT recommended: this vault will contain your dotfiles and an encrypted secrets blob)."
+      die_public_remote "$remote_url" "${PUBLIC_PROBE_URL:-$remote_url}"
     fi
   fi
 
@@ -845,7 +1088,11 @@ cmd_backup() {
     info "committed backup($host): $ts"
     if [ "$no_push" != "yes" ] && [ "$CFG_AUTO_PUSH" = "yes" ] && git remote get-url origin >/dev/null 2>&1; then
       info "pushing..."
-      git push origin "HEAD:$CFG_BRANCH" || die "push failed"
+      if ! git push origin "HEAD:$CFG_BRANCH"; then
+        err "push failed"
+        hint_push_remote_fix "$remote_url"
+        exit 1
+      fi
     fi
   fi
   info "backup complete."
@@ -853,7 +1100,7 @@ cmd_backup() {
 }
 
 cmd_status() {
-  [ -d "$VAULT_DIR" ] || die "no vault at $VAULT_DIR"
+  [ -d "$VAULT_DIR" ] || die_no_vault
   load_config
   parse_manifest
   ensure_state_dir
@@ -925,12 +1172,18 @@ print_plan_list() {
 }
 
 cmd_verify() {
-  [ -d "$VAULT_DIR" ] || die "no vault at $VAULT_DIR"
+  [ -d "$VAULT_DIR" ] || die_no_vault
   load_config
   local enc="$VAULT_DIR/vault/secrets.tar.gz.enc"
   local meta="$VAULT_DIR/vault/secrets.meta"
   [ -f "$enc" ] || { info "no secret tier present"; return 0; }
-  [ -f "$meta" ] || die "secrets.meta missing"
+  if [ ! -f "$meta" ]; then
+    err "secrets.meta missing (expected next to the encrypted blob)"
+    echo "  The secret archive exists but its metadata file does not - the vault may be incomplete or corrupted." >&2
+    echo "  If you have never successfully backed up secrets, run:  $SELF backup" >&2
+    echo "  Otherwise restore secrets.meta from another clone of this vault, then re-run verify." >&2
+    exit 1
+  fi
 
   local backend; backend="$(get_meta "$meta" backend)"
   ensure_state_dir
@@ -964,13 +1217,14 @@ cmd_restore() {
   done
 
   if [ -n "$from" ]; then
-    [ -e "$VAULT_DIR" ] && [ "$(ls -A "$VAULT_DIR" 2>/dev/null)" ] && die "vault directory already exists and is non-empty: $VAULT_DIR"
+    [ -e "$VAULT_DIR" ] && [ "$(ls -A "$VAULT_DIR" 2>/dev/null)" ] && die_vault_exists restore
+    is_placeholder_remote "$from" && die_placeholder_remote "$from"
     info "cloning vault from $from"
     clone_vault "$from" "$VAULT_DIR"
     ensure_gitignore
   fi
 
-  [ -d "$VAULT_DIR" ] || die "no vault at $VAULT_DIR"
+  [ -d "$VAULT_DIR" ] || die_no_vault
   load_config
   parse_manifest
   ensure_state_dir
@@ -1041,6 +1295,7 @@ cmd_restore() {
   fi
 
   if [ "$force" != "yes" ]; then
+    info "Existing files that differ will be copied under $backup_dir before overwrite."
     confirm "Proceed with restore into $HOME?" || { info "aborted"; rm -f "$out_tar"; return 1; }
   fi
 
@@ -1103,9 +1358,13 @@ cmd_pass() {
         return 0
       fi
       local pass pass2
+      info "This passphrase encrypts the secret tier (SSH keys and anything under [secret] in the manifest)."
+      warn "If you forget it, those secrets are unrecoverable - store a copy in a password manager too."
+      warn "Anyone with this passphrase can decrypt your vault if they obtain the encrypted blob."
       read -r -s -p "Vault passphrase: " pass; echo
       read -r -s -p "Confirm: " pass2; echo
       [ "$pass" = "$pass2" ] || die "passphrases did not match"
+      [ -n "$pass" ] || die "empty passphrase"
       security add-generic-password -U -s dot-vault -a "$USER" -w "$pass"
       unset pass pass2
       info "stored in macOS Keychain (service: dot-vault)"
@@ -1240,6 +1499,10 @@ Usage: $SELF <command> [options]
 
 Commands:
   init [--dir D] [--remote URL] [--from URL] [--yes]
+      Create a new vault. Prefer: $SELF init
+      (interactive - detects your GitHub user / can create the private repo with gh).
+      Or: $SELF init --remote git@github.com:YOUR_GITHUB_USER/dotvault.git
+      Do NOT paste docs placeholders like you/my-dotvault.
   backup [--dir D] [--no-push] [--quiet]
   restore [--dir D] [--from URL] [--dry-run] [--force] [--only plain|secrets]
   status [--dir D]
