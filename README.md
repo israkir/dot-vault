@@ -4,28 +4,32 @@ Your laptop dies, or gets stolen, or just gets replaced. Now you're on a fresh m
 
 Setting up a new machine - or a VM, or a container, or a box you're handed for two days - shouldn't mean reconstructing your environment from memory and scattered backups. It should be: clone a repo, run one command, done.
 
-`dot-vault` is a zero-dependency backup/restore tool for SSH keys, shells profiles, dotfiles, and terminal configs. One bash script, no language runtime, no package manager - just tools already on your Mac or Linux box (`bash`, `git`, `tar`, `openssl` or `gpg`, `grep`, `find`).
+`dot-vault` is a zero-dependency backup/restore tool for SSH keys, shell profiles, dotfiles, and terminal configs. One bash script, no language runtime, no package manager - just tools already on your Mac or Linux box (`bash`, `git`, `tar`, `gzip`, `openssl`, `grep`, `find`, `sed`).
 
 **This repo is the tool** and is meant to be public. Your actual dotfiles and keys never live here - `dotvault init` creates a separate **private** vault repo of your own that holds your data.
 
 ## Install
 
-Clone this repo and put `dotvault` on your `PATH`:
+`dotvault` handles your SSH keys. Before running someone else's script against them, read it - it's one file, no minified bundle, no build step to hide behind: [`dotvault`](dotvault).
+
+Clone this repo and put `dotvault` on your `PATH`. `~/.local/bin` needs no `sudo` and exists (or is easy to create and add to `PATH`) on both Intel and Apple Silicon Macs and on Linux; `/usr/local/bin` works too but may need `sudo` and, on newer Apple Silicon Macs, may not exist by default.
 
 ```sh
 git clone https://github.com/israkir/dot-vault.git
 cd dot-vault
-ln -s "$PWD/dotvault" /usr/local/bin/dotvault
+mkdir -p ~/.local/bin
+ln -s "$PWD/dotvault" ~/.local/bin/dotvault
+# make sure ~/.local/bin is on PATH (add to your shell rc if not)
 ```
 
-Or skip the clone and just grab the one file:
+Or skip the clone and just grab the one file (read it first!):
 
 ```sh
-curl -o /usr/local/bin/dotvault https://raw.githubusercontent.com/israkir/dot-vault/main/dotvault
-chmod +x /usr/local/bin/dotvault
+curl -o ~/.local/bin/dotvault https://raw.githubusercontent.com/israkir/dot-vault/main/dotvault
+chmod +x ~/.local/bin/dotvault
 ```
 
-Requires bash (3.2+, the version macOS ships), git, tar, gzip, grep, find, sed, and openssl (or gpg). All of these ship standard on macOS and any mainstream Linux distro. Nothing else to install.
+Requires bash (3.2+, the version macOS ships), git, tar, gzip, grep, find, and sed - all standard on macOS and any mainstream Linux distro - plus openssl, which is mandatory (it's also used for hashing/HMAC/change-detection even when the `gpg` encryption backend is selected). `gpg` is an optional extra, only needed if you set `ENCRYPTION_BACKEND=gpg`. Nothing else to install.
 
 ## Quickstart
 
@@ -69,6 +73,8 @@ This is the one chicken-and-egg problem worth calling out: your vault repo is pr
    cd ~/.dotvault && git remote set-url origin git@github.com:YOUR_GITHUB_USER/dotvault.git
    ```
 
+**Do step 4 promptly.** Until you do, the token is sitting in plaintext in `~/.dotvault/.git/config` (git stores the full `https://<token>@...` remote URL there). That's an unavoidable side effect of the HTTPS-token bootstrap itself, not a bug - it's exactly why step 1 says to scope the token read-only to just this one repo, and why step 4 exists.
+
 ## Commands
 
 | Command | What it does |
@@ -80,6 +86,8 @@ This is the one chicken-and-egg problem worth calling out: your vault repo is pr
 | `dotvault verify` | Prove the secret tier is decryptable without touching `$HOME` (integrity check + listing). |
 | `dotvault pass set\|test` | Store/check your vault passphrase in the macOS Keychain (or get guidance on Linux). |
 | `dotvault schedule install\|uninstall\|status` | Set up a daily automatic backup (launchd on macOS, cron on Linux). |
+| `dotvault version` | Print the version number. |
+| `dotvault help` | Show usage. |
 
 The vault location resolves as: `--dir <path>` flag > `DOTVAULT_DIR` env var > `~/.dotvault` (default).
 
@@ -95,10 +103,12 @@ Your vault repo (**not** this one) looks like:
     plain/                # readable mirror of your dotfiles - diffable git history
     secrets.tar.gz.enc     # one encrypted archive for everything sensitive
     secrets.meta           # crypto parameters + integrity tag
-  .state/                  # gitignored: lock file, tmp files, logs
+  .state/                  # gitignored: lock file, tmp files, logs, restore backups
 ```
 
 Two tiers, on purpose: your shell config and editor settings are useful to diff and read in plain git history; your SSH keys and anything else sensitive go into a single encrypted blob instead.
+
+`.state/restore-backup-<timestamp>/` holds a **plaintext** copy of every file a `restore` overwrote (including decrypted secrets like SSH keys), made just before the overwrite. It's how `restore` avoids destroying local edits you hadn't backed up yet. It's gitignored, but it is plaintext on disk - the most recent 5 are kept and older ones are pruned automatically after each successful restore; delete it yourself if you want it gone sooner.
 
 ## The manifest
 
@@ -117,9 +127,11 @@ Two tiers, on purpose: your shell config and editor settings are useful to diff 
 .DS_Store
 ```
 
-Paths are relative to `$HOME` unless they start with `/`. Excludes apply to both tiers - shell history files and socket files are excluded by default since they're either useless to back up or actively dangerous (shell history often contains secrets typed on the command line).
+Paths are relative to `$HOME` unless they start with `/`, but **dotvault only backs up paths under `$HOME`** - an absolute path is only valid if it's still under `$HOME` (e.g. `$HOME/.config/foo`). An absolute path that resolves *outside* `$HOME` is a hard error at parse time, naming the offending manifest line, rather than being silently dropped. Excludes apply to both tiers - shell history files and socket files are excluded by default since they're either useless to back up or actively dangerous (shell history often contains secrets typed on the command line).
 
 `init` finds `.aws/`, `.gnupg/`, and `.netrc` if present but leaves them commented out with a warning - they're long-lived credentials, worth a deliberate decision rather than an automatic one.
+
+**Symlinks:** if a manifest entry points at a symlink (a common "dotfiles repo + symlinks into `$HOME`" layout), `backup` stores the symlink's *target content* as a regular file - it dereferences on backup, it doesn't back up the link itself. On `restore`, that stored content is written back as a regular file, **replacing** the symlink at that path rather than writing through it into whatever it still points at. If you restore onto a machine where `~/.zshrc` is a symlink into a separate dotfiles repo, that repo's file is left untouched; `~/.zshrc` becomes a plain file with the vaulted content. The restore plan (and `--dry-run`) flags these as `<path> (replaces symlink)` so it's never a surprise.
 
 ## Config
 

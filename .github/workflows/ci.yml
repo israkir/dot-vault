@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install gnupg (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y gnupg
+
+      - name: Install gnupg (macOS)
+        if: runner.os == 'macOS'
+        run: command -v gpg >/dev/null 2>&1 || brew install gnupg
+
+      - name: bash version
+        run: bash --version
+
+      - name: Run e2e suite
+        run: ./tests/e2e.sh
+
+  shellcheck:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install shellcheck
+        run: sudo apt-get update && sudo apt-get install -y shellcheck
+      - name: shellcheck dotvault
+        run: shellcheck -s bash dotvault
+      - name: shellcheck tests/e2e.sh
+        run: shellcheck -s bash tests/e2e.sh

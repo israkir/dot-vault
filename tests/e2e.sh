@@ -81,6 +81,18 @@ lower_iter() {
     "$vault/config" > "$vault/config.tmp" && mv "$vault/config.tmp" "$vault/config"
 }
 
+# ENCRYPTION_BACKEND=auto silently picks gpg over openssl whenever gpg
+# happens to be installed on the machine running the suite - scenarios that
+# assert on openssl-specific mechanics (PBKDF2_ITER, the HMAC "integrity
+# check failed" message, byte-offset tampering in an openssl ciphertext)
+# must pin the backend explicitly so they don't become flaky depending on
+# what's installed locally or in CI.
+force_openssl_backend() {
+  local vault="$1"
+  awk -F= '$1=="ENCRYPTION_BACKEND"{print "ENCRYPTION_BACKEND=openssl"; next} {print}' \
+    "$vault/config" > "$vault/config.tmp" && mv "$vault/config.tmp" "$vault/config"
+}
+
 # insert an entry under the right manifest section (appending to the file
 # blindly lands it after [exclude], which silently misfiles it).
 manifest_add() {
@@ -157,14 +169,14 @@ run_scenario() {
   rc=$?
   if [ "$rc" -eq 77 ]; then
     echo "SKIP"
-    [ -n "$out" ] && echo "$out" | sed 's/^/    /'
+    [ -n "$out" ] && printf '    %s\n' "${out//$'\n'/$'\n    '}"
     SKIP_COUNT=$((SKIP_COUNT + 1))
   elif [ "$rc" -eq 0 ]; then
     echo "ok"
     PASS_COUNT=$((PASS_COUNT + 1))
   else
     echo "FAIL"
-    echo "$out" | sed 's/^/    /'
+    printf '    %s\n' "${out//$'\n'/$'\n    '}"
     FAIL_COUNT=$((FAIL_COUNT + 1))
   fi
 }
@@ -172,6 +184,18 @@ run_scenario() {
 skip_scenario() {
   echo "    $*"
   exit 77
+}
+
+# flip one byte at a fixed offset in a binary file - portable (od + dd),
+# no python3 dependency for a tool that otherwise needs nothing but bash.
+flip_byte() {
+  local file="$1" offset="${2:-20}"
+  command -v dd >/dev/null 2>&1 || skip_scenario "dd not installed"
+  command -v od >/dev/null 2>&1 || skip_scenario "od not installed"
+  local orig new
+  orig="$(od -An -tu1 -j "$offset" -N 1 "$file" | tr -d ' ')"
+  if [ "$orig" = "255" ]; then new=0; else new=255; fi
+  printf '%b' "\\$(printf '%03o' "$new")" | dd of="$file" bs=1 seek="$offset" count=1 conv=notrunc 2>/dev/null
 }
 
 # ---------------------------------------------------------------------------
@@ -301,14 +325,11 @@ scenario_5() {
   seed_basic_home "$sbox/home"
   local bare; bare="$(sandbox_bare "$sbox")"
   dv "$sbox" init --yes --remote "$bare" >/dev/null
+  force_openssl_backend "$sbox/vault"
   lower_iter "$sbox/vault"
   dv "$sbox" backup >/dev/null || fail_scenario "backup failed"
 
-  python3 -c "
-data = bytearray(open('$sbox/vault/vault/secrets.tar.gz.enc','rb').read())
-data[20] ^= 0xFF
-open('$sbox/vault/vault/secrets.tar.gz.enc','wb').write(data)
-"
+  flip_byte "$sbox/vault/vault/secrets.tar.gz.enc" 20
 
   local out; out="$(dv "$sbox" verify 2>&1)"; local rc=$?
   assert_exit 1 "$rc" "verify should fail on tampered blob"
@@ -332,6 +353,7 @@ scenario_6() {
   seed_basic_home "$sbox/home"
   local bare; bare="$(sandbox_bare "$sbox")"
   dv "$sbox" init --yes --remote "$bare" >/dev/null
+  force_openssl_backend "$sbox/vault"
   lower_iter "$sbox/vault"
   dv "$sbox" backup >/dev/null || fail_scenario "backup failed"
 
@@ -455,6 +477,7 @@ scenario_9() {
   seed_basic_home "$sbox/home"
   local bare; bare="$(sandbox_bare "$sbox")"
   dv "$sbox" init --yes --remote "$bare" >/dev/null
+  force_openssl_backend "$sbox/vault"
   lower_iter "$sbox/vault"
   dv "$sbox" backup >/dev/null || fail_scenario "first backup failed"
 
@@ -714,10 +737,150 @@ scenario_18() {
 }
 
 # ---------------------------------------------------------------------------
+# 19: backup must not revert the user's own manifest/config edits (P0-1) -
+#     a manifest-added path survives not just the backup that adds it, but
+#     the NEXT backup too (which re-reads the manifest from disk)
+# ---------------------------------------------------------------------------
+scenario_19() {
+  local sbox; sbox="$(new_sandbox)"
+  seed_basic_home "$sbox/home"
+  local bare; bare="$(sandbox_bare "$sbox")"
+  dv "$sbox" init --yes --remote "$bare" >/dev/null
+  lower_iter "$sbox/vault"
+  dv "$sbox" backup >/dev/null || fail_scenario "initial backup failed"
+
+  mkdir -p "$sbox/home/notes"
+  echo "note content" > "$sbox/home/notes/todo.txt"
+  manifest_add "$sbox/vault" plain "notes/"
+  awk -F= '$1=="AUTO_PUSH"{print "AUTO_PUSH=no"; next} {print}' \
+    "$sbox/vault/config" > "$sbox/vault/config.tmp" && mv "$sbox/vault/config.tmp" "$sbox/vault/config"
+
+  dv "$sbox" backup >/dev/null || fail_scenario "backup after manifest+config edit failed"
+  grep -q '^notes/$' "$sbox/vault/manifest" || fail_scenario "manifest edit (notes/) was reverted by backup"
+  grep -q '^AUTO_PUSH=no$' "$sbox/vault/config" || fail_scenario "config edit (AUTO_PUSH=no) was reverted by backup"
+  assert_file "$sbox/vault/vault/plain/notes/todo.txt" "manifest-added path not in the vault after the backup that added it"
+
+  # the actual data-loss bug: if that first backup silently reverted the
+  # manifest edit on disk (while still using the in-memory copy to decide
+  # what to back up), a SECOND backup re-reads the reverted manifest and
+  # deletes notes/ from the vault.
+  dv "$sbox" backup >/dev/null || fail_scenario "second backup failed"
+  assert_file "$sbox/vault/vault/plain/notes/todo.txt" "notes/ was dropped from the vault by the second backup - manifest edit did not survive"
+}
+
+# ---------------------------------------------------------------------------
+# 20: a manifest entry that matches nothing on disk warns instead of
+#     failing silently (P0-2), in both backup and status
+# ---------------------------------------------------------------------------
+scenario_20() {
+  local sbox; sbox="$(new_sandbox)"
+  seed_basic_home "$sbox/home"
+  local bare; bare="$(sandbox_bare "$sbox")"
+  dv "$sbox" init --yes --remote "$bare" >/dev/null
+  manifest_add "$sbox/vault" plain ".this_file_does_not_exist_anywhere"
+  lower_iter "$sbox/vault"
+
+  local out; out="$(dv "$sbox" backup 2>&1)"
+  assert_contains "manifest entry matched nothing on disk: .this_file_does_not_exist_anywhere" "$out" \
+    "backup should warn about a manifest entry that matches nothing"
+  assert_contains "backup complete" "$out" "a nothing-matched entry should warn, not abort the whole backup"
+
+  out="$(dv "$sbox" status 2>&1)"
+  assert_contains "manifest entry matched nothing on disk: .this_file_does_not_exist_anywhere" "$out" \
+    "status should also report the dangling manifest entry"
+}
+
+# ---------------------------------------------------------------------------
+# 21: restore and verify take the lock too (P0-3) - both refuse to run
+#     while a backup (or anything else) holds .state/lock
+# ---------------------------------------------------------------------------
+scenario_21() {
+  local sbox; sbox="$(new_sandbox)"
+  seed_basic_home "$sbox/home"
+  local bare; bare="$(sandbox_bare "$sbox")"
+  dv "$sbox" init --yes --remote "$bare" >/dev/null
+  lower_iter "$sbox/vault"
+  dv "$sbox" backup >/dev/null || fail_scenario "backup failed"
+
+  mkdir -p "$sbox/vault/.state/lock"
+  local out rc
+  out="$(dv "$sbox" restore --force 2>&1)"; rc=$?
+  assert_ne "0" "$rc" "restore should refuse to run while locked"
+  assert_contains "another dotvault operation" "$out"
+
+  out="$(dv "$sbox" verify 2>&1)"; rc=$?
+  assert_ne "0" "$rc" "verify should refuse to run while locked"
+  assert_contains "another dotvault operation" "$out"
+
+  rmdir "$sbox/vault/.state/lock"
+  dv "$sbox" restore --force >/dev/null || fail_scenario "restore after clearing the stale lock failed"
+  [ -d "$sbox/vault/.state/lock" ] && fail_scenario "lock left behind after a normal restore"
+  return 0
+}
+
+# ---------------------------------------------------------------------------
+# 22: init with no git commit identity configured fails loudly instead of
+#     reporting success on a vault with zero commits (P1-4)
+# ---------------------------------------------------------------------------
+scenario_22() {
+  local sbox; sbox="$(new_sandbox)"
+  seed_basic_home "$sbox/home"
+  local bare; bare="$(sandbox_bare "$sbox")"
+  local blank_gitconfig="$sbox/blank_gitconfig"
+  : > "$blank_gitconfig"
+
+  local out rc
+  out="$(HOME="$sbox/home" DOTVAULT_DIR="$sbox/vault" DOTVAULT_PASSPHRASE="${DOTVAULT_PASSPHRASE:-correct-horse-battery-staple}" \
+    GIT_CONFIG_GLOBAL="$blank_gitconfig" GIT_CONFIG_SYSTEM=/dev/null \
+    /bin/bash "$DOTVAULT" init --yes --remote "$bare" 2>&1)"; rc=$?
+  assert_ne "0" "$rc" "init with no git identity configured must fail, not silently report success"
+  assert_contains "git commit identity is not configured" "$out"
+  assert_not_contains "init complete" "$out" "init must not report success when the initial commit could not be made"
+
+  # fixing identity and re-running should now succeed normally
+  rm -rf "$sbox/vault"
+  dv "$sbox" init --yes --remote "$bare" >/dev/null || fail_scenario "init failed even with a real git identity configured"
+  local commit_count
+  commit_count="$(git -C "$sbox/vault" log --oneline | wc -l | tr -d ' ')"
+  [ "$commit_count" -ge 1 ] || fail_scenario "init with a valid identity should produce at least one commit"
+}
+
+# ---------------------------------------------------------------------------
+# 23: restore replaces a symlinked destination with a real file instead of
+#     writing through it into whatever it points at (P1-6)
+# ---------------------------------------------------------------------------
+scenario_23() {
+  local sbox; sbox="$(new_sandbox)"
+  seed_basic_home "$sbox/home"
+  local bare; bare="$(sandbox_bare "$sbox")"
+  dv "$sbox" init --yes --remote "$bare" >/dev/null
+  lower_iter "$sbox/vault"
+  dv "$sbox" backup >/dev/null || fail_scenario "backup failed"
+
+  # simulate a dotfiles-repo + symlink layout: ~/.zshrc -> ~/dotfiles/zshrc
+  mkdir -p "$sbox/home/dotfiles"
+  echo "SEPARATE REPO CONTENT - must not be touched" > "$sbox/home/dotfiles/zshrc"
+  rm -f "$sbox/home/.zshrc"
+  ln -s "$sbox/home/dotfiles/zshrc" "$sbox/home/.zshrc"
+
+  local out; out="$(dv "$sbox" restore --dry-run 2>&1)"
+  assert_contains ".zshrc (replaces symlink)" "$out" "dry-run plan should flag the symlink replacement"
+
+  dv "$sbox" restore --force >/dev/null || fail_scenario "restore failed"
+
+  [ -L "$sbox/home/.zshrc" ] && fail_scenario ".zshrc should be a regular file after restore, not still a symlink"
+  grep -q "SEPARATE REPO CONTENT" "$sbox/home/.zshrc" \
+    && fail_scenario "restore wrote through the symlink into .zshrc instead of replacing it"
+  grep -q "SEPARATE REPO CONTENT" "$sbox/home/dotfiles/zshrc" \
+    || fail_scenario "restore modified the symlink's target file in the separate dotfiles repo"
+  diff -q "$sbox/vault/vault/plain/.zshrc" "$sbox/home/.zshrc" >/dev/null || fail_scenario "restored .zshrc content does not match the vault"
+}
+
+# ---------------------------------------------------------------------------
 # runner
 # ---------------------------------------------------------------------------
 
-ALL_SCENARIOS="0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18"
+ALL_SCENARIOS="0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23"
 declare -a NAMES
 NAMES[0]="bash -n / shellcheck advisory"
 NAMES[1]="init creates vault + manifest"
@@ -738,6 +901,11 @@ NAMES[15]="status: drift detection"
 NAMES[16]="schedule install --print: safe preview"
 NAMES[17]="multi-machine sync + staleness warning"
 NAMES[18]="gpg backend round-trip"
+NAMES[19]="backup preserves manifest/config edits across two runs"
+NAMES[20]="manifest entry matching nothing warns, doesn't fail silently"
+NAMES[21]="restore and verify take the lock too"
+NAMES[22]="init with no git identity fails loudly"
+NAMES[23]="restore replaces a symlink instead of writing through it"
 
 TO_RUN="${*:-$ALL_SCENARIOS}"
 
