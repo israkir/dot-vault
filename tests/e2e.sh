@@ -121,7 +121,15 @@ EOF
 }
 
 file_perm() {
-  stat -f "%Lp" "$1" 2>/dev/null || stat -c "%a" "$1" 2>/dev/null
+  # GNU coreutils: -c. BSD/macOS: -f. Do not try BSD -f first on Linux —
+  # there `stat -f` means --file-system, still prints to stdout, and exits
+  # non-zero when the format string is treated as a path, so `||` would
+  # concatenate both outputs.
+  if stat --version >/dev/null 2>&1; then
+    stat -c "%a" "$1"
+  else
+    stat -f "%Lp" "$1"
+  fi
 }
 
 fail_scenario() {

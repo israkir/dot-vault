@@ -1695,7 +1695,9 @@ check_base_deps() {
 
 main() {
   local cmd="${1:-}"
-  [ -n "$cmd" ] && shift || true
+  if [ -n "$cmd" ]; then
+    shift
+  fi
   VAULT_DIR="$(resolve_vault_dir "$@")"
   trap 'run_cleanup; release_lock' EXIT INT TERM
 
