@@ -420,7 +420,7 @@ leak_scan() {
   # No empty alternation branches (e.g. "(RSA |)") - some grep
   # implementations (ugrep in particular) error out on those instead of
   # matching, and a scan that errors must not be treated as "no hits".
-  pattern='BEGIN ([A-Z]+ )*PRIVATE KEY|ghp_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]+|BEGIN PGP PRIVATE|glpat-[A-Za-z0-9_-]{20,}|sk-[A-Za-z0-9_-]{20,}|AIza[A-Za-z0-9_-]{35}|npm_[A-Za-z0-9]{30,}|hf_[A-Za-z0-9]{30,}'
+  pattern='BEGIN ([A-Z]+ )*PRIVATE KEY|ghp_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]+|BEGIN PGP PRIVATE|glpat-[A-Za-z0-9_-]{20,}|sk-[A-Za-z0-9_-]{20,}|AIza[A-Za-z0-9_-]{35}|npm_[A-Za-z0-9]{30,}|hf_[A-Za-z0-9]{30,}|pdl_(live|sdbx)_apikey_[A-Za-z0-9]{26}_[A-Za-z0-9]{22}|pdl_ntfset_[A-Za-z0-9]{26}_[A-Za-z0-9]{32}'
   local hits status
   if hits="$(command grep -RIlE "$pattern" "$dir" 2>/dev/null)"; then
     status=0
