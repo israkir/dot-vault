@@ -21,11 +21,8 @@ launchd, and crontab are never touched. Run dotvault through the `dv` /
 `dv_as` helpers so that stays true. See the comment at the top of
 `tests/e2e.sh` for details.
 
-Scenarios don't depend on each other, so you can run them in parallel:
-
-```sh
-seq 0 48 | xargs -P 6 -n 1 ./tests/e2e.sh
-```
+Scenarios run in parallel, one per CPU core, so they must not depend on each
+other. `JOBS=1 ./tests/e2e.sh` runs them one at a time.
 
 Also run, if available locally (CI always runs both):
 
@@ -52,6 +49,28 @@ parameter expansion like `${s//pat/rep}` are all fine - bash 3.2 has those.
 If you're not sure whether something is bash-3.2-safe, test against the
 actual macOS `/bin/bash`, not whatever `bash --version` prints in a Linux
 CI container or a Homebrew-installed shell.
+
+## Starting programs is what costs time
+
+A shell script is slow when it starts a program per file: a few
+milliseconds each, times every file in the vault. Loops over files should
+stick to bash builtins and hand whole lists to one `git`, `awk` or `cp`
+(see `classify_plain_files` and `copy_files`). Scenario 50 fails if that
+slips.
+
+Don't print inside a `while ... done < <(command)` loop. In bash 3.2 the
+command exiting can interrupt the `printf`, and the run fails at random
+(about once in 300 listings on a busy Mac). Write the command's output to a
+file or variable first, then loop over that.
+
+## CI
+
+- `ci.yml` runs shellcheck and the suite on Linux, for every push to `main`
+  and every pull request.
+- `macos.yml` runs the suite on macOS when the script or its tests change.
+  GitHub sometimes has no macOS runner free and cancels the job before it
+  starts; `macos-retry.yml` then runs it again, up to three times. A macOS
+  job that is red with **no steps** says nothing about the code.
 
 ## Every behavior change needs an e2e scenario
 

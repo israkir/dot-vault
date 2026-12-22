@@ -56,6 +56,8 @@ All notable changes to this project are documented here.
 - `schedule install` failed on Linux with an empty crontab, removed other
   jobs containing "dotvault", and accepted invalid times.
 - `SIGTERM` was ignored during a backup.
+- On macOS, a backup could fail at random with `printf: write error:
+  Interrupted system call`.
 - Interactive `init` can create a local-only vault, and no longer loops or
   quits silently.
 - `tests/e2e.sh` removes its sandboxes. They used to pile up in `$TMPDIR`.
@@ -67,11 +69,20 @@ All notable changes to this project are documented here.
 - `backup` stops before deleting more than half of the plain files (and at
   least 10).
 - `[scan-ignore]` manifest section.
+- Scheduled runs retry `fetch` and `push`, and give up on a dead SSH
+  connection instead of hanging.
+- A lock left behind by a crash is taken over by the next run, which also
+  removes any decrypted files the crashed run left in `.state/tmp`.
 - Leak-scan patterns for Paddle API keys (`pdl_live_apikey_`,
   `pdl_sdbx_apikey_`) and webhook secrets (`pdl_ntfset_`).
 
 ### Changed
 
+- `backup`, `restore` and `status` no longer start several programs per
+  file. With 300 files they are about 3 to 25 times faster.
+- `tests/e2e.sh` runs scenarios in parallel (`JOBS=1` for one at a time).
+- CI: lint and Linux tests share one job, and macOS has its own workflow on
+  Intel runners that is retried when GitHub has no runner free.
 - `ENCRYPTION_BACKEND=auto` keeps the backend of an existing vault and uses
   `openssl` for a new one, so a vault can be opened on a machine without
   `gpg` unless you chose `gpg`.

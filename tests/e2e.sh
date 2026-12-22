@@ -10,6 +10,7 @@
 # Usage:
 #   tests/e2e.sh              # run everything
 #   tests/e2e.sh 2 4 7         # run only scenarios 2, 4, 7
+#   JOBS=1 tests/e2e.sh        # one at a time (default: one per CPU core)
 #   KEEP_SANDBOX=1 tests/e2e.sh 7   # leave the sandbox on disk for inspection
 #   RUN_NETWORK_TESTS=1 tests/e2e.sh 8   # also run the opt-in live-network check
 #
@@ -26,13 +27,18 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 DOTVAULT="$HERE/../dotvault"
 # every sandbox goes in here. Scenarios run in subshells, so a list kept in a
 # variable would be empty again by the time cleanup reads it.
-SANDBOX_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/dotvault-e2e.XXXXXX")" || exit 1
-SANDBOX_ROOT="$(cd "$SANDBOX_ROOT" && pwd)"
-PASS_COUNT=0
-FAIL_COUNT=0
-SKIP_COUNT=0
+# Workers started by the runner at the bottom share their parent's folder.
+WORKER_ROOT="${E2E_WORKER_ROOT:-}"
+unset E2E_WORKER_ROOT
+if [ -n "$WORKER_ROOT" ]; then
+  SANDBOX_ROOT="$WORKER_ROOT"
+else
+  SANDBOX_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/dotvault-e2e.XXXXXX")" || exit 1
+  SANDBOX_ROOT="$(cd "$SANDBOX_ROOT" && pwd)"
+fi
 
 cleanup_all() {
+  [ -z "$WORKER_ROOT" ] || return 0
   if [ "${KEEP_SANDBOX:-0}" = "1" ]; then
     echo "sandboxes kept in $SANDBOX_ROOT"
     return 0
@@ -62,8 +68,8 @@ EOF
   local cmd
   for cmd in security launchctl crontab osascript notify-send; do
     printf '#!/bin/sh\necho "%s $*" >> "%s"\nexit 1\n' "$cmd" "$sbox/stub.log" > "$sbox/stubs/$cmd"
-    chmod +x "$sbox/stubs/$cmd"
   done
+  chmod +x "$sbox/stubs"/*
   printf '%s\n' "$sbox"
 }
 
@@ -230,24 +236,20 @@ assert_not_contains() {
   return 0
 }
 
+# run one scenario and print its result as a single block, so that the output
+# of scenarios running at the same time does not get mixed up.
 run_scenario() {
-  local num="$1" name="$2" fn="$3"
-  printf '[%2s] %s ... ' "$num" "$name"
-  local out rc
+  local num="$1" fn="scenario_$1" out rc started=$SECONDS result
+  local name="${NAMES[$num]:-$fn}"
   out="$( ( "$fn" ) 2>&1 )"
   rc=$?
-  if [ "$rc" -eq 77 ]; then
-    echo "SKIP"
-    [ -n "$out" ] && printf '    %s\n' "${out//$'\n'/$'\n    '}"
-    SKIP_COUNT=$((SKIP_COUNT + 1))
-  elif [ "$rc" -eq 0 ]; then
-    echo "ok"
-    PASS_COUNT=$((PASS_COUNT + 1))
-  else
-    echo "FAIL"
-    printf '    %s\n' "${out//$'\n'/$'\n    '}"
-    FAIL_COUNT=$((FAIL_COUNT + 1))
-  fi
+  result="$(printf '[%2s] %s ...' "$num" "$name")"
+  case "$rc" in
+    0) echo "$result ok" ;;
+    77) printf '%s SKIP\n    %s\n' "$result" "${out//$'\n'/$'\n'    }" ;;
+    *) printf '%s FAIL\n    %s\n' "$result" "${out//$'\n'/$'\n'    }" ;;
+  esac
+  echo "$rc $((SECONDS - started))" > "$SANDBOX_ROOT/result.$num"
 }
 
 skip_scenario() {
@@ -1555,34 +1557,42 @@ scenario_43() {
 # 44: a mistyped passphrase never re-encrypts the vault; `pass change` does
 #     it on purpose, `pass test` tells whether the configured one fits
 # ---------------------------------------------------------------------------
-scenario_44() {
+# with the given backend
+passphrase_drill() {
+  local backend="$1" out
   local sbox; sbox="$(new_sandbox)"
-  local backend out
-  for backend in openssl gpg; do
-    if [ "$backend" = "gpg" ] && ! command -v gpg >/dev/null 2>&1; then continue; fi
-    rm -rf "${sbox:?}/vault" "${sbox:?}/home"
-    mkdir -p "$sbox/home/.ssh"
-    echo key > "$sbox/home/.ssh/id"
-    make_vault "$sbox" '[secret]\n.ssh/\n'
-    set_config "$sbox/vault" ENCRYPTION_BACKEND "$backend"
-    DOTVAULT_PASSPHRASE=right must_backup "$sbox" ""
-    echo key2 > "$sbox/home/.ssh/id2"
-    DOTVAULT_PASSPHRASE=typo must_refuse "$sbox" "" "does not open the existing vault"
-    assert_contains "blob OK, 1 files" "$(DOTVAULT_PASSPHRASE=right dv "$sbox" verify 2>&1)" "$backend"
-    DOTVAULT_PASSPHRASE=right must_backup "$sbox" ""
+  mkdir -p "$sbox/home/.ssh"
+  echo key > "$sbox/home/.ssh/id"
+  make_vault "$sbox" '[secret]\n.ssh/\n'
+  set_config "$sbox/vault" ENCRYPTION_BACKEND "$backend"
+  DOTVAULT_PASSPHRASE=right must_backup "$sbox" ""
+  echo key2 > "$sbox/home/.ssh/id2"
+  DOTVAULT_PASSPHRASE=typo must_refuse "$sbox" "" "does not open the existing vault"
+  assert_contains "blob OK, 1 files" "$(DOTVAULT_PASSPHRASE=right dv "$sbox" verify 2>&1)" "$backend"
+  DOTVAULT_PASSPHRASE=right must_backup "$sbox" ""
 
-    out="$(DOTVAULT_PASSPHRASE=typo DOTVAULT_NEW_PASSPHRASE=new dv "$sbox" pass change 2>&1)" \
-      && fail_scenario "$backend: pass change must need the current passphrase"
-    out="$(DOTVAULT_PASSPHRASE=right DOTVAULT_NEW_PASSPHRASE=new dv "$sbox" pass change 2>&1)" \
-      || fail_scenario "$backend: pass change failed: $out"
-    assert_contains "blob OK, 2 files" "$(DOTVAULT_PASSPHRASE=new dv "$sbox" verify 2>&1)" "$backend"
-    DOTVAULT_PASSPHRASE=right dv "$sbox" verify >/dev/null 2>&1 && fail_scenario "$backend: the old passphrase still works"
-    DOTVAULT_PASSPHRASE=new must_backup "$sbox" ""
-    assert_contains "secret tier unchanged" "$OUT" "$backend: changing the passphrase is not a changed secret"
-    assert_contains "opens this vault" "$(DOTVAULT_PASSPHRASE=new dv "$sbox" pass test 2>&1)"
-    assert_contains "does not open this vault" "$(DOTVAULT_PASSPHRASE=right dv "$sbox" pass test 2>&1)"
-  done
+  out="$(DOTVAULT_PASSPHRASE=typo DOTVAULT_NEW_PASSPHRASE=new dv "$sbox" pass change 2>&1)" \
+    && fail_scenario "$backend: pass change must need the current passphrase"
+  out="$(DOTVAULT_PASSPHRASE=right DOTVAULT_NEW_PASSPHRASE=new dv "$sbox" pass change 2>&1)" \
+    || fail_scenario "$backend: pass change failed: $out"
+  assert_contains "blob OK, 2 files" "$(DOTVAULT_PASSPHRASE=new dv "$sbox" verify 2>&1)" "$backend"
+  DOTVAULT_PASSPHRASE=right dv "$sbox" verify >/dev/null 2>&1 && fail_scenario "$backend: the old passphrase still works"
+  DOTVAULT_PASSPHRASE=new must_backup "$sbox" ""
+  assert_contains "secret tier unchanged" "$OUT" "$backend: changing the passphrase is not a changed secret"
+  assert_contains "opens this vault" "$(DOTVAULT_PASSPHRASE=new dv "$sbox" pass test 2>&1)"
+  assert_contains "does not open this vault" "$(DOTVAULT_PASSPHRASE=right dv "$sbox" pass test 2>&1)"
+}
+scenario_44() { passphrase_drill openssl; }
+scenario_53() {
+  command -v gpg >/dev/null 2>&1 || skip_scenario "gpg not installed"
+  passphrase_drill gpg
+}
 
+# ---------------------------------------------------------------------------
+# 54: changing the passphrase on a machine that is behind
+# ---------------------------------------------------------------------------
+scenario_54() {
+  local out sbox
   # changing it on a machine that is behind takes the newer secrets along
   sbox="$(new_sandbox)"
   local bare; bare="$(sandbox_bare "$sbox")"
@@ -1749,10 +1759,138 @@ EOF
 }
 
 # ---------------------------------------------------------------------------
+# 49: odd file names survive backup, status, another machine's newer version
+#     and restore
+# ---------------------------------------------------------------------------
+scenario_49() {
+  local sbox; sbox="$(new_sandbox)"
+  local bare; bare="$(sandbox_bare "$sbox")"
+  local dir="$sbox/home/.config/odd" name out
+  mkdir -p "$dir/sub dir" "$dir/sub" "$sbox/home/.ssh"
+  # shellcheck disable=SC2016 # a literal $HOME is one of the odd names
+  for name in 'two  spaces' ' leading' '-dash' 'quote"d' "it's" 'back\\slash' 'star*' 'q?[a]' '#hash' '$HOME' 'ünï' $'tab\there' \
+      'sub dir/x' 'sub/y' 'sub.z' 'sub-a'; do
+    printf 'v1 of %s\n' "$name" > "$dir/$name"
+  done
+  echo s > "$sbox/home/.ssh/-odd \"key\""
+  make_vault "$sbox" '[plain]\n.config/odd/\n[secret]\n.ssh/\n' "$bare"
+  must_backup "$sbox" ""
+  dv "$sbox" status --exit-code >/dev/null 2>&1 || fail_scenario "status sees changes right after a backup: $(dv "$sbox" status 2>&1)"
+  dv_as "$sbox" 2 restore --from "$bare" --force >/dev/null || fail_scenario "restore failed"
+  diff -r "$sbox/home/.config" "$sbox/home2/.config" || fail_scenario "restored files differ"
+  assert_eq "s" "$(cat "$sbox/home2/.ssh/-odd \"key\"")"
+
+  # A changes all of them; B, which changed nothing, keeps A's versions
+  for name in "$dir"/* "$dir/sub/y" "$dir/sub dir/x"; do [ -f "$name" ] && echo v2 >> "$name"; done
+  must_backup "$sbox" ""
+  must_backup "$sbox" 2
+  diff -r "$sbox/home/.config" "$sbox/vault2/vault/plain/.config" || fail_scenario "B did not keep A's versions"
+  assert_eq "$(git -C "$sbox/vault" rev-parse HEAD)" "$(git -C "$bare" rev-parse main)" "B had nothing to push"
+  dv_as "$sbox" 2 restore --force >/dev/null || fail_scenario "second restore failed"
+  diff -r "$sbox/home/.config" "$sbox/home2/.config" || fail_scenario "files differ after the second restore"
+  out="$(dv_as "$sbox" 2 restore --dry-run 2>&1)"
+  assert_contains "already up to date: 17" "$out"
+}
+
+# ---------------------------------------------------------------------------
+# 50: the number of programs started does not grow with the number of files
+# ---------------------------------------------------------------------------
+scenario_50() {
+  local sbox; sbox="$(new_sandbox)"
+  local bare; bare="$(sandbox_bare "$sbox")"
+  local cmd real i=0 step count
+  mkdir -p "$sbox/home/.config/many"
+  while [ $i -lt 200 ]; do echo "$i" > "$sbox/home/.config/many/$i"; i=$((i+1)); done
+  make_vault "$sbox" '[plain]\n.config/many/\n' "$bare"
+  for cmd in git cp cmp mkdir rm chmod grep sed cat awk find dirname openssl; do
+    real="$(command -v "$cmd")"
+    printf '#!/bin/sh\necho %s >> "%s/calls"\nexec "%s" "$@"\n' "$cmd" "$sbox" "$real" > "$sbox/stubs/$cmd"
+    chmod +x "$sbox/stubs/$cmd"
+  done
+  for step in "first backup" "backup again" "status" "restore onto a new machine" "restore again" "backup, all newer in the vault"; do
+    : > "$sbox/calls"
+    case "$step" in
+      "first backup"|"backup again") must_backup "$sbox" "" ;;
+      status) dv "$sbox" status >/dev/null 2>&1 || fail_scenario "status failed" ;;
+      "restore onto a new machine") dv_as "$sbox" 2 restore --from "$bare" --force >/dev/null || fail_scenario "restore failed" ;;
+      "restore again") dv_as "$sbox" 2 restore --force >/dev/null || fail_scenario "restore failed" ;;
+      *)
+        for i in "$sbox/home/.config/many"/*; do echo more >> "$i"; done
+        must_backup "$sbox" ""
+        : > "$sbox/calls"
+        must_backup "$sbox" 2
+        assert_contains ".config/many/199" "$OUT"
+        ;;
+    esac
+    count="$(wc -l < "$sbox/calls" | tr -d ' ')"
+    [ "$count" -lt 150 ] || fail_scenario "$step started $count programs for 200 files"
+  done
+}
+
+# ---------------------------------------------------------------------------
+# 51: a lock left by a crashed run is taken over, decrypted leftovers are
+#     removed; the lock of a live run or of another machine is respected
+# ---------------------------------------------------------------------------
+scenario_51() {
+  local sbox; sbox="$(new_sandbox)"
+  local state="$sbox/vault/.state" dead
+  echo a > "$sbox/home/.a"
+  make_vault "$sbox" '[plain]\n.a\n'
+  sh -c 'exit 0' & dead=$!
+  wait "$dead"
+
+  mkdir "$state/lock"
+  echo "$$ $(hostname)" > "$state/lock/owner"
+  must_refuse "$sbox" "" "appears to be running"
+  echo "$dead some-other-machine" > "$state/lock/owner"
+  must_refuse "$sbox" "" "appears to be running"
+  echo "$dead $(hostname)" > "$state/lock/owner"
+  echo "decrypted" > "$state/tmp/secrets.tar.$dead"
+  must_backup "$sbox" ""
+  assert_contains "ended without cleaning up" "$OUT"
+  assert_not_file "$state/tmp/secrets.tar.$dead" "leftovers of the crashed run"
+  [ -d "$state/lock" ] && fail_scenario "lock left behind"
+  must_backup "$sbox" ""
+  assert_not_contains "ended without cleaning up" "$OUT"
+}
+
+# ---------------------------------------------------------------------------
+# 52: scheduled runs try again when the network is not there yet
+# ---------------------------------------------------------------------------
+scenario_52() {
+  local sbox; sbox="$(new_sandbox)"
+  local bare; bare="$(sandbox_bare "$sbox")"
+  local git; git="$(command -v git)"
+  echo a > "$sbox/home/.a"
+  make_vault "$sbox" '[plain]\n.a\n' "$bare"
+  # network "comes back" on the second attempt of each command
+  cat > "$sbox/stubs/git" <<EOF
+#!/bin/sh
+case "\$1" in
+  fetch|push)
+    if [ ! -e "$sbox/\$1.failed" ]; then touch "$sbox/\$1.failed"; exit 128; fi ;;
+esac
+exec "$git" "\$@"
+EOF
+  # shellcheck disable=SC2016 # expanded when the stand-in runs
+  printf '#!/bin/sh\necho "$1" >> "%s"\n' "$sbox/sleeps" > "$sbox/stubs/sleep"
+  chmod +x "$sbox/stubs/git" "$sbox/stubs/sleep"
+  must_backup "$sbox" "" --quiet --notify
+  assert_eq "$(git -C "$sbox/vault" rev-parse HEAD)" "$(git -C "$bare" rev-parse main)" "backup should have been pushed"
+  assert_eq "2" "$(wc -l < "$sbox/sleeps" | tr -d ' ')" "one pause per failed command"
+
+  # somebody at the terminal gets the answer right away
+  rm "$sbox/fetch.failed" "$sbox/sleeps"
+  must_backup "$sbox" ""
+  assert_contains "offline or fetch failed" "$OUT"
+  assert_not_file "$sbox/sleeps" "an interactive run should not wait"
+}
+
+# ---------------------------------------------------------------------------
 # runner
 # ---------------------------------------------------------------------------
 
-ALL_SCENARIOS="0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48"
+ALL_SCENARIOS="0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54"
 declare -a NAMES
 NAMES[0]="bash -n / shellcheck advisory"
 NAMES[1]="init creates vault + manifest"
@@ -1798,27 +1936,51 @@ NAMES[40]="signals end the run; failure notification"
 NAMES[41]="mass deletion needs --force"
 NAMES[42]="public check: every spelling of a forge URL"
 NAMES[43]="restore: blocked paths, --only, pruning, tokens"
-NAMES[44]="passphrase typo refused; pass change; pass test"
+NAMES[44]="passphrase typo; pass change; pass test (openssl)"
 NAMES[45]="cloned PASSPHRASE_CMD is not run unasked"
 NAMES[46]="status: deletions and --exit-code"
 NAMES[47]="Keychain: not in ps, ASCII only"
 NAMES[48]="interactive init: local-only and end of input"
+NAMES[49]="odd file names survive everything"
+NAMES[50]="work does not grow with the number of files"
+NAMES[51]="lock of a crashed run is taken over"
+NAMES[52]="scheduled runs retry the network"
+NAMES[53]="passphrase typo; pass change; pass test (gpg)"
+NAMES[54]="pass change takes another machine's secrets along"
+
+if [ -n "$WORKER_ROOT" ]; then
+  run_scenario "$1"
+  exit 0
+fi
 
 TO_RUN="${*:-$ALL_SCENARIOS}"
+for n in $TO_RUN; do
+  if ! declare -f "scenario_$n" >/dev/null 2>&1; then
+    echo "no such scenario: $n" >&2
+    exit 2
+  fi
+done
+JOBS="${JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)}"
 
 echo "dotvault e2e suite - $DOTVAULT"
-echo "bash: $(/bin/bash --version | head -n1)"
+echo "bash: $(/bin/bash --version | sed -n 1p), $JOBS at a time"
 echo
 
+# shellcheck disable=SC2086 # one word per scenario number
+printf '%s\n' $TO_RUN | E2E_WORKER_ROOT="$SANDBOX_ROOT" xargs -P "$JOBS" -n 1 /bin/bash "$HERE/e2e.sh"
+
+# a worker that died without reporting counts as failed
+passed=0 failed="" skipped=0
 for n in $TO_RUN; do
-  fn="scenario_$n"
-  if ! declare -f "$fn" >/dev/null 2>&1; then
-    echo "[$n] unknown scenario, skipping"
-    continue
-  fi
-  run_scenario "$n" "${NAMES[$n]:-$fn}" "$fn"
+  rc=""
+  read -r rc _ 2>/dev/null < "$SANDBOX_ROOT/result.$n" || true
+  case "$rc" in
+    0) passed=$((passed + 1)) ;;
+    77) skipped=$((skipped + 1)) ;;
+    *) failed="$failed $n" ;;
+  esac
 done
 
 echo
-echo "passed: $PASS_COUNT  failed: $FAIL_COUNT  skipped: $SKIP_COUNT"
-[ "$FAIL_COUNT" -eq 0 ]
+echo "passed: $passed  failed: $(echo "$failed" | wc -w | tr -d " ")  skipped: $skipped  (${SECONDS}s)"
+[ -z "$failed" ] || { echo "failed scenarios:$failed"; exit 1; }

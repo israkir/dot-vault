@@ -184,7 +184,7 @@ dotvault schedule status
 dotvault schedule uninstall
 ```
 
-Installs a `launchd` agent on macOS (`~/Library/LaunchAgents/com.dotvault.backup.plist`) or a crontab entry on Linux. Logs go to `~/.dotvault/.state/log/`, and a failed run shows a desktop notification (on Linux only if `notify-send` can reach your desktop from cron). Run `schedule install` again after changing the time or moving the script.
+Installs a `launchd` agent on macOS (`~/Library/LaunchAgents/com.dotvault.backup.plist`) or a crontab entry on Linux. Logs go to `~/.dotvault/.state/log/`, and a failed run shows a desktop notification (on Linux only if `notify-send` can reach your desktop from cron). A scheduled run tries the network again twice (after 5 and 20 seconds) before giving up, because laptops often wake up offline. If a run was cut off by a crash or power loss, the next one notices, cleans up and carries on. Run `schedule install` again after changing the time or moving the script.
 
 ## Threat model
 
@@ -209,6 +209,7 @@ Your real `$HOME`, vault, git config, Keychain, launchd, and crontab are never t
 ```sh
 tests/e2e.sh                         # run everything
 tests/e2e.sh 2 4 7                   # run only scenarios 2, 4, and 7
+JOBS=1 tests/e2e.sh                  # one at a time instead of one per CPU core
 KEEP_SANDBOX=1 tests/e2e.sh 7        # leave the sandbox on disk to inspect
 RUN_NETWORK_TESTS=1 tests/e2e.sh 8   # also run the opt-in live-network check
 ```

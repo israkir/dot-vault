@@ -175,10 +175,7 @@ ensure_state_dir() {
 TMP_CLEANUP_PATHS=()
 register_cleanup() { TMP_CLEANUP_PATHS+=("$1"); }
 run_cleanup() {
-  local p
-  for p in "${TMP_CLEANUP_PATHS[@]:-}"; do
-    [ -n "$p" ] && rm -rf "$p"
-  done
+  [ ${#TMP_CLEANUP_PATHS[@]} -eq 0 ] || rm -rf "${TMP_CLEANUP_PATHS[@]}"
   return 0
 }
 
@@ -217,11 +214,11 @@ LOCK_DIR=""
 acquire_lock() {
   ensure_state_dir
   local dir="$VAULT_DIR/.state/lock"
-  if ! mkdir "$dir" 2>/dev/null; then
+  if ! mkdir "$dir" 2>/dev/null && ! take_over_dead_lock "$dir"; then
     err "another $SELF operation appears to be running (lock: $dir)"
     echo "  If a previous run was interrupted (Ctrl+C, crash), the lock may be stale." >&2
     echo "  Only remove it if no other $SELF process is running:" >&2
-    echo "    rmdir \"$dir\"" >&2
+    echo "    rm -r \"$dir\"" >&2
     echo "  then re-run your command." >&2
     exit 1
   fi
@@ -230,10 +227,38 @@ acquire_lock() {
   # already held by another dotvault process), releasing someone else's
   # lock out from under them.
   LOCK_DIR="$dir"
+  printf '%s %s\n' "$$" "$(hostname 2>/dev/null || true)" > "$dir/owner"
+}
+
+# after a crash or power cut the lock stays behind, and every scheduled
+# backup from then on would refuse to run. Take it over, but only if its
+# owner is known to be gone: same machine, and no such process.
+take_over_dead_lock() {
+  local dir="$1" pid host owner
+  owner="$(cat "$dir/owner" 2>/dev/null || true)"
+  read -r pid host <<< "$owner" || true
+  case "$pid" in ""|*[!0-9]*) return 1 ;; esac
+  [ -n "$host" ] && [ "$host" = "$(hostname 2>/dev/null || true)" ] || return 1
+  if kill -0 "$pid" 2>/dev/null || ps -p "$pid" >/dev/null 2>&1; then return 1; fi
+  # mv is atomic, so of two runs that get here only one goes on
+  mv "$dir" "$dir.dead.$$" 2>/dev/null || return 1
+  if [ "$(cat "$dir.dead.$$/owner" 2>/dev/null || true)" != "$owner" ]; then
+    mv "$dir.dead.$$" "$dir" 2>/dev/null || true
+    return 1
+  fi
+  rm -rf "$dir.dead.$$"
+  mkdir "$dir" 2>/dev/null || return 1
+  warn "an earlier run ended without cleaning up (crash or power loss) - continuing"
+  # it may have left decrypted files behind
+  rm -rf "$VAULT_DIR/.state/tmp"
+  ensure_state_dir
 }
 
 release_lock() {
-  [ -n "$LOCK_DIR" ] && [ -d "$LOCK_DIR" ] && rmdir "$LOCK_DIR" 2>/dev/null
+  if [ -n "$LOCK_DIR" ]; then
+    rm -f "$LOCK_DIR/owner"
+    rmdir "$LOCK_DIR" 2>/dev/null || true
+  fi
   LOCK_DIR=""
 }
 
@@ -555,7 +580,13 @@ expand_path() {
     is_excluded "$top" || printf '%s\n' "$top"
     return 0
   fi
+  # find has to be finished before the loop prints anything (so no
+  # "done < <(find ...)"): in bash 3.2 a child that exits just then can
+  # interrupt the printf, which fails the whole run at random.
+  local found
+  found="$(find -H "$top" \( -type f -o -type l \) -print 2>/dev/null || true)"
   while IFS= read -r f; do
+    [ -n "$f" ] || continue
     # the vault may live inside a backed-up folder; copying it into itself
     # would grow it on every run.
     if [ -n "$VAULT_REL" ]; then
@@ -574,7 +605,7 @@ expand_path() {
       fi
     fi
     printf '%s\n' "$f"
-  done < <(find -H "$top" \( -type f -o -type l \) -print 2>/dev/null)
+  done <<< "$found"
   return 0
 }
 
@@ -1097,14 +1128,15 @@ die_public_remote() {
 
 # git pushes to the push URL(s), which can differ from the fetch URL.
 refuse_public_remote() {
-  local url
+  local url urls
   [ "$CFG_ALLOW_PUBLIC_REMOTE" = "yes" ] && return 0
+  urls="$(git remote get-url --push --all origin)"
   while IFS= read -r url; do
     [ -n "$url" ] || continue
     if remote_is_public "$url"; then
       die_public_remote "$url" "$PUBLIC_PROBE_URL"
     fi
-  done < <(git remote get-url --push --all origin)
+  done <<< "$urls"
 }
 
 # ---------------------------------------------------------------------------
@@ -1445,13 +1477,75 @@ head_blob() {
   git -C "$VAULT_DIR" rev-parse -q --verify HEAD:vault/secrets.tar.gz.enc 2>/dev/null || true
 }
 
-# object id of a path in a tree, empty if absent or not a regular file
-# (a nested repo committed by an older version shows up as such).
-blob_in_tree() {
-  local tree="$1" path="$2" mode type oid
-  # shellcheck disable=SC2034 # type is only there to split the fields
-  read -r mode type oid < <(git -C "$VAULT_DIR" --literal-pathspecs ls-tree "$tree" -- "$path" | cut -f1) || true
-  case "$mode" in 100*) printf '%s\n' "$oid" ;; esac
+# Files are compared by git object id, for a whole tier at once: starting a
+# program or two per file is what makes a shell script slow. Each list below
+# has one "<object id><TAB><path>" line per file.
+
+# regular files of a git tree. (A nested repo committed by an older version
+# is not one, so it counts as absent.)
+tree_files() {
+  git -C "$VAULT_DIR" ls-tree -r -z "$1" | LC_ALL=C tr '\0' '\n' \
+    | LC_ALL=C awk '/^100/ { print $3 substr($0, index($0, "\t")) }'
+}
+
+# object ids of files on disk, in the order of the list.
+hash_files() {
+  local dir="$1" list="$2"
+  [ -s "$list" ] || return 0
+  ( cd "$dir" && sed 's#^#./#' "$list" | git --git-dir="$VAULT_DIR/.git" hash-object --no-filters --stdin-paths )
+}
+
+# what happened to each plain file that is not the same in $HOME and in the
+# vault, as "<what>/<path>" lines:
+#   new      only in $HOME
+#   ours     changed here since the two last matched
+#   theirs   changed in the vault, by another machine
+#   both     changed in both places
+#   gone     deleted here
+#   absent   in the vault, and this machine never had that version
+classify_plain_files() {
+  local home_files="$1" base="$VAULT_DIR/.state/tmp/base.$$" vault="$VAULT_DIR/.state/tmp/vault.$$"
+  register_cleanup "$base"
+  register_cleanup "$vault"
+  tree_files "$BASE_TREE" > "$base"
+  tree_files "$(head_plain_tree)" > "$vault"
+  LC_ALL=C awk '
+    { tab = index($0, "\t"); id = substr($0, 1, tab - 1); path = substr($0, tab + 1) }
+    list == "base" { base[path] = id }
+    list == "vault" { vault[path] = id; vault_paths[++v] = path }
+    list == "home" { home[path] = id; home_paths[++h] = path }
+    END {
+      for (i = 1; i <= h; i++) {
+        path = home_paths[i]
+        if (!(path in vault)) print "new/" path
+        else if (vault[path] == home[path]) continue
+        else if (base[path] == vault[path]) print "ours/" path
+        else if (base[path] == home[path]) print "theirs/" path
+        else print "both/" path
+      }
+      for (i = 1; i <= v; i++) {
+        path = vault_paths[i]
+        if (path in home) continue
+        print (base[path] == vault[path] ? "gone/" : "absent/") path
+      }
+    }' list=base "$base" list=vault "$vault" list=home "$home_files"
+}
+
+# copy the listed files from one folder to another, one cp per folder.
+copy_files() {
+  local from="$1" to="$2" list="$3" rel dir current="" batch=()
+  while IFS= read -r rel; do
+    dir="."
+    case "$rel" in */*) dir="${rel%/*}" ;; esac
+    if [ ${#batch[@]} -gt 0 ] && { [ "$dir" != "$current" ] || [ ${#batch[@]} -ge 200 ]; }; then
+      cp -p "${batch[@]}" "$to/$current/" || return 1
+      batch=()
+    fi
+    [ -d "$to/$dir" ] || mkdir -p "$to/$dir" || return 1
+    current="$dir"
+    batch+=("$from/$rel")
+  done < "$list"
+  [ ${#batch[@]} -eq 0 ] || cp -p "${batch[@]}" "$to/$current/"
 }
 
 record_secrets_state() {
@@ -1482,6 +1576,33 @@ load_base() {
   fi
 }
 
+# nobody is watching a scheduled run (they pass --quiet), and it often starts
+# right as a laptop wakes up, before the network is back.
+unattended() { [ "$QUIET" = "yes" ] || [ "$NOTIFY" = "yes" ]; }
+
+# git command that talks to the remote, repeated for unattended runs.
+with_retries() {
+  local wait
+  "$@" && return 0
+  unattended || return 1
+  for wait in 5 20; do
+    sleep "$wait"
+    "$@" && return 0
+  done
+  return 1
+}
+
+fetch_origin() { git fetch origin >/dev/null 2>&1; }
+
+# a connection that dies silently would otherwise keep a scheduled run, and
+# with it the lock, alive for hours.
+limit_ssh_waiting() {
+  unattended || return 0
+  [ -z "${GIT_SSH_COMMAND:-}${GIT_SSH:-}" ] || return 0
+  git config core.sshCommand >/dev/null && return 0
+  export GIT_SSH_COMMAND="ssh -o ConnectTimeout=20 -o ServerAliveInterval=15 -o ServerAliveCountMax=4"
+}
+
 # bring in what other machines pushed. The user's uncommitted manifest and
 # config edits get a commit of their own first: git then either merges them
 # or stops cleanly, instead of leaving conflict markers in the files.
@@ -1489,7 +1610,7 @@ sync_with_remote() {
   local force="$1" upstream="origin/$CFG_BRANCH" behind
   git remote get-url origin >/dev/null 2>&1 || return 0
   info "fetching remote..."
-  if ! git fetch origin >/dev/null 2>&1; then
+  if ! with_retries fetch_origin; then
     warn "offline or fetch failed - continuing locally"
     return 0
   fi
@@ -1566,11 +1687,7 @@ rebuild_plain_tier() {
   VAULT_TIER_DIRTY="yes"
   rm -rf "$plain_dir"
   mkdir -p "$plain_dir"
-  local rel
-  while IFS= read -r rel; do
-    case "$rel" in */*) mkdir -p "$plain_dir/${rel%/*}" ;; esac
-    cp -p "$HOME/$rel" "$plain_dir/$rel" || die "could not copy $HOME/$rel into the vault"
-  done < "$list"
+  copy_files "$HOME" "$plain_dir" "$list" || die "could not copy your files into the vault"
 
   # -f: ignore rules (the user's global one, or a .gitignore in a backed-up
   # folder) are about other repos, not about what belongs in a backup.
@@ -1578,24 +1695,21 @@ rebuild_plain_tier() {
   git add -A -f -- vault/plain
   HOME_TREE="$(git write-tree --prefix=vault/plain/ 2>/dev/null || empty_tree)"
 
-  local vault_tree theirs ours base kept="" conflicts=""
-  vault_tree="$(head_plain_tree)"
-  while IFS= read -r -d '' rel; do
-    theirs="$(blob_in_tree "$vault_tree" "$rel")"
-    [ -n "$theirs" ] || continue
-    ours="$(blob_in_tree "$HOME_TREE" "$rel")"
-    [ "$ours" != "$theirs" ] || continue
-    base="$(blob_in_tree "$BASE_TREE" "$rel")"
-    [ "$base" != "$theirs" ] || continue
-    if [ -n "$ours" ] && [ "$ours" != "$base" ]; then
-      [ "$force" = "yes" ] || conflicts="$conflicts    $rel"$'\n'
-      continue
-    fi
-    plain_tier_covers "$rel" || continue
-    if grep -qxF -- "$rel" "$secrets"; then continue; fi
-    keep_vault_version "$vault_tree" "$rel" "$theirs"
-    kept="$kept    $rel"$'\n'
-  done < <(git diff-tree -r -z --no-renames --name-only "$vault_tree" "$HOME_TREE")
+  local home_files="$VAULT_DIR/.state/tmp/home.$$" changes="$VAULT_DIR/.state/tmp/changes.$$" keep="$VAULT_DIR/.state/tmp/keep.$$"
+  register_cleanup "$home_files"
+  register_cleanup "$changes"
+  register_cleanup "$keep"
+  tree_files "$HOME_TREE" > "$home_files"
+  classify_plain_files "$home_files" > "$changes"
+  : > "$keep"
+  local line rel conflicts=""
+  while IFS= read -r line; do
+    rel="${line#*/}"
+    case "$line" in
+      both/*) [ "$force" = "yes" ] || conflicts="$conflicts    $rel"$'\n' ;;
+      theirs/*|absent/*) if plain_tier_covers "$rel"; then printf '%s\n' "$rel" >> "$keep"; fi ;;
+    esac
+  done < "$changes"
 
   if [ -n "$conflicts" ]; then
     err "changed both on this machine and in the vault since they last matched:"
@@ -1605,9 +1719,10 @@ rebuild_plain_tier() {
     echo "    - or keep this machine's version:  $SELF backup --force" >&2
     exit 1
   fi
-  if [ -n "$kept" ]; then
+  if [ -s "$keep" ]; then
+    keep_vault_versions "$keep"
     info "the vault has newer or additional files from another machine, leaving them as they are:"
-    [ "$QUIET" = "yes" ] || printf '%s' "$kept"
+    [ "$QUIET" = "yes" ] || sed 's/^/    /' "$keep"
     info "  ('$SELF restore' brings them to this machine)"
   fi
 
@@ -1615,22 +1730,22 @@ rebuild_plain_tier() {
   # read; restore needs it. Once private stays private, or two machines with
   # different modes would keep flipping the list.
   while IFS= read -r rel; do
-    [ -f "$plain_dir/$rel" ] && chmod go-rwx "$plain_dir/$rel"
-  done < "$old_private"
+    if [ -f "$plain_dir/$rel" ]; then chmod go-rwx "$plain_dir/$rel"; fi
+  done < <(LC_ALL=C comm -12 "$old_private" <(cd "$plain_dir" && find . -type f -perm -004 | sed 's#^\./##' | LC_ALL=C sort))
   ( cd "$plain_dir" && find . -type f ! -perm -004 | sed 's#^\./##' | LC_ALL=C sort ) > "$private"
   [ -s "$private" ] || rm -f "$private"
 }
 
-keep_vault_version() {
-  local tree="$1" rel="$2" oid="$3" dest="$VAULT_DIR/vault/plain/$2"
-  case "$rel" in
-    */*) mkdir -p "${dest%/*}" 2>/dev/null || die "'$rel' is a file here but a folder in the vault (or the other way round) - resolve that by hand" ;;
-  esac
-  [ ! -d "$dest" ] || die "'$rel' is a folder here but a file in the vault - resolve that by hand"
-  git cat-file blob "$oid" > "$dest"
-  case "$(git --literal-pathspecs ls-tree "$tree" -- "$rel")" in
-    100755*) chmod +x "$dest" ;;
-  esac
+# put the committed version of these plain files back into the vault folder.
+keep_vault_versions() {
+  local list="$1" rel parent
+  while IFS= read -r rel; do
+    [ ! -d "vault/plain/$rel" ] || die "'$rel' is a folder here but a file in the vault - resolve that by hand"
+    parent="vault/plain/$rel"
+    while parent="${parent%/*}"; [ ! -e "$parent" ]; do :; done
+    [ -d "$parent" ] || die "'$rel' is a file here but a folder in the vault (or the other way round) - resolve that by hand"
+  done < "$list"
+  sed 's#^#vault/plain/#' "$list" | tr '\n' '\0' | xargs -0 git --literal-pathspecs checkout -q HEAD --
 }
 
 # a folder that failed to mount or got deleted looks just like "the user
@@ -1745,7 +1860,7 @@ push_if_needed() {
   fi
   refuse_public_remote
   info "pushing..."
-  if ! git push origin "HEAD:$CFG_BRANCH"; then
+  if ! with_retries git push origin "HEAD:$CFG_BRANCH"; then
     err "push failed"
     hint_push_remote_fix "$(git remote get-url origin)"
     exit 1
@@ -1772,6 +1887,7 @@ cmd_backup() {
   acquire_lock
   cd "$VAULT_DIR"
   check_git_identity
+  limit_ssh_waiting
   ensure_gitignore
   ensure_git_attributes "$VAULT_DIR"
   trust_passphrase_cmd
@@ -1848,41 +1964,37 @@ cmd_status() {
   plain_list "$secrets" > "$list"
 
   info "plain tier drift vs \$HOME:"
-  local rel vaulted base differences=0
+  local readable="$VAULT_DIR/.state/tmp/status_readable.$$" home_files="$VAULT_DIR/.state/tmp/status_home.$$"
+  local line rel differences=0
+  register_cleanup "$readable"
+  register_cleanup "$home_files"
   while IFS= read -r rel; do
-    vaulted="$VAULT_DIR/vault/plain/$rel"
-    if [ ! -f "$vaulted" ]; then
-      echo "  new: $rel"; differences=$((differences+1))
-    elif ! cmp -s "$HOME/$rel" "$vaulted"; then
-      base="$(blob_in_tree "$BASE_TREE" "$rel")"
-      if [ -n "$base" ] && [ "$base" != "$(blob_in_tree "$(head_plain_tree)" "$rel")" ] \
-          && [ "$base" = "$(git hash-object --no-filters "$HOME/$rel")" ]; then
-        echo "  newer in the vault: $rel"
-      else
-        echo "  changed: $rel"
-      fi
-      differences=$((differences+1))
-    fi
-  done < "$list"
-
-  # a file tracked in the vault but no longer produced by the manifest
-  # (removed from $HOME, or dropped from the manifest) won't show as "new"
-  # or "changed" above, yet the next backup will delete it from the vault -
-  # surface that now instead of silently.
-  while IFS= read -r rel; do
-    if [ -n "$(blob_in_tree "$BASE_TREE" "$rel")" ] || ! plain_tier_covers "$rel"; then
-      echo "  deleted: $rel"
+    if [ -r "$HOME/$rel" ]; then
+      printf '%s\n' "$rel"
     else
-      echo "  only in the vault: $rel"
+      warn "cannot be read, so the next backup will fail: $rel"
     fi
+  done < "$list" > "$readable"
+  hash_files "$HOME" "$readable" | paste - "$readable" > "$home_files"
+
+  # everything the next backup would do to the plain tier, deletions included
+  local changes="$VAULT_DIR/.state/tmp/status_changes.$$"
+  register_cleanup "$changes"
+  classify_plain_files "$home_files" > "$changes"
+  while IFS= read -r line; do
+    rel="${line#*/}"
+    case "$line" in
+      new/*) echo "  new: $rel" ;;
+      ours/*) echo "  changed: $rel" ;;
+      theirs/*) echo "  newer in the vault: $rel" ;;
+      both/*) echo "  changed here and in the vault: $rel" ;;
+      gone/*) echo "  deleted: $rel" ;;
+      absent/*)
+        if plain_tier_covers "$rel"; then echo "  only in the vault: $rel"; else echo "  deleted: $rel"; fi
+        ;;
+    esac
     differences=$((differences+1))
-  done < <(cd "$VAULT_DIR/vault/plain" 2>/dev/null && find . -name .git -prune -o -type f -print | sed 's#^\./##' | LC_ALL=C sort | LC_ALL=C comm -23 - "$list")
-  # versions up to 0.1.0 copied .git folders along, which made git record
-  # only a pointer to that repo instead of the files in it.
-  while IFS= read -r rel; do
-    echo "  never really in the vault (fixed by the next backup): ${rel%.git}"
-    differences=$((differences+1))
-  done < <(cd "$VAULT_DIR/vault/plain" 2>/dev/null && find . -name .git -prune | sed 's#^\./##' | LC_ALL=C sort)
+  done < "$changes"
   [ "$differences" -eq 0 ] && echo "  (none)"
 
   require_readable "$secrets"
@@ -1975,57 +2087,73 @@ PLAN_OVERWRITE=()
 PLAN_BLOCKED=()
 PLAN_UNCHANGED=0
 
-# sort one file into the restore plan.
-plan_file() {
-  local src="$1" rel="$2" note="$3" dest="$HOME/$2" parent
-  if [ -L "$dest" ]; then
-    PLAN_OVERWRITE+=("$rel$note (replaces symlink)")
-    return 0
-  elif [ -d "$dest" ]; then
-    PLAN_BLOCKED+=("$rel$note - a folder is in the way")
-    return 0
-  elif [ -e "$dest" ]; then
-    if cmp -s "$src" "$dest"; then
-      PLAN_UNCHANGED=$((PLAN_UNCHANGED + 1))
-    else
-      PLAN_OVERWRITE+=("$rel$note")
+# sort the files of one tier into the restore plan. What has to be written
+# goes to "$work.new" (nothing there yet) or "$work.over".
+plan_files() {
+  local from="$1" list="$2" work="$3" note="$4" rel dest parent ours theirs
+  local same="$work.same"
+  : > "$work.new"
+  : > "$work.over"
+  while IFS= read -r rel; do
+    if [ -f "$HOME/$rel" ] && [ -r "$HOME/$rel" ] && [ ! -L "$HOME/$rel" ] && [ ! -L "$from/$rel" ]; then
+      printf '%s\n' "$rel"
     fi
-    return 0
-  fi
-  parent="${dest%/*}"
-  while [ ! -e "$parent" ] && [ ! -L "$parent" ]; do parent="${parent%/*}"; done
-  if [ -d "$parent" ]; then
-    PLAN_NEW+=("$rel$note")
-  else
-    PLAN_BLOCKED+=("$rel$note - ${parent#"$HOME"/} is not a folder")
-  fi
+  done < "$list" > "$same"
+  hash_files "$HOME" "$same" > "$work.home"
+  hash_files "$from" "$same" > "$work.vault"
+
+  while IFS= read -r rel; do
+    dest="$HOME/$rel"
+    if [ -L "$dest" ]; then
+      PLAN_OVERWRITE+=("$rel$note (replaces symlink)")
+    elif [ -d "$dest" ]; then
+      PLAN_BLOCKED+=("$rel$note - a folder is in the way")
+      continue
+    elif [ -e "$dest" ]; then
+      # same condition as above: the next line of the comparison is ours
+      if [ -f "$dest" ] && [ -r "$dest" ] && [ ! -L "$from/$rel" ]; then
+        read -r ours theirs <&3 || die "could not compare $dest with the vault"
+        if [ "$ours" = "$theirs" ]; then
+          PLAN_UNCHANGED=$((PLAN_UNCHANGED + 1))
+          continue
+        fi
+      fi
+      PLAN_OVERWRITE+=("$rel$note")
+    else
+      parent="${dest%/*}"
+      while [ ! -e "$parent" ] && [ ! -L "$parent" ]; do parent="${parent%/*}"; done
+      if [ ! -d "$parent" ]; then
+        PLAN_BLOCKED+=("$rel$note - ${parent#"$HOME"/} is not a folder")
+        continue
+      fi
+      PLAN_NEW+=("$rel$note")
+      printf '%s\n' "$rel" >> "$work.new"
+      continue
+    fi
+    printf '%s\n' "$rel" >> "$work.over"
+  done < "$list" 3< <(paste "$work.home" "$work.vault")
 }
 
 # write one file into $HOME, saving what it replaces.
 restore_file() {
-  local src="$1" rel="$2" private="$3" dest="$HOME/$2"
-  if [ ! -L "$dest" ] && [ ! -L "$src" ] && [ -f "$dest" ] && cmp -s "$src" "$dest"; then
-    return 0
-  fi
+  local src="$1" rel="$2" private="$3" dest="$HOME/$2" saved="$RESTORE_BACKUP_DIR/$2"
   if [ -e "$dest" ] && [ ! -d "$dest" ]; then
-    ( umask 077 && mkdir -p "$(dirname "$RESTORE_BACKUP_DIR/$rel")" )
-    cp -p "$dest" "$RESTORE_BACKUP_DIR/$rel" || die "could not save $dest before overwriting it - stopped"
+    [ -d "${saved%/*}" ] || ( umask 077 && mkdir -p "${saved%/*}" )
+    cp -p "$dest" "$saved" || die "could not save $dest before overwriting it - stopped"
     RESTORE_MADE_BACKUP="yes"
     # git only keeps the executable bit, so a file that is private here
     # must not come back readable for everyone.
-    [ -n "$(find "$RESTORE_BACKUP_DIR/$rel" -prune ! -perm -004)" ] && private="yes"
+    [ -n "$(find "$saved" -prune ! -perm -004)" ] && private="yes"
   fi
-  if [ "$private" = "yes" ]; then
-    ( umask 077 && mkdir -p "$(dirname "$dest")" )
-  else
-    mkdir -p "$(dirname "$dest")"
+  if [ ! -d "${dest%/*}" ]; then
+    if [ "$private" = "yes" ]; then ( umask 077 && mkdir -p "${dest%/*}" ); else mkdir -p "${dest%/*}"; fi
   fi
   # rm first: if $dest is a symlink (e.g. a dotfiles-repo layout like
   # ~/.zshrc -> ~/dotfiles/zshrc), cp -p onto it would write THROUGH the
   # link into whatever it points at - silently rewriting a file in a
   # separate repo the user didn't ask dotvault to touch. Removing the
   # link first makes restore replace it with a real file instead.
-  rm -f "$dest"
+  if [ -e "$dest" ] || [ -L "$dest" ]; then rm -f "$dest"; fi
   if [ -L "$src" ]; then
     # only archives written by older versions contain links
     ln -s "$(readlink "$src")" "$dest"
@@ -2033,6 +2161,25 @@ restore_file() {
   fi
   cp -p "$src" "$dest" || die "could not write $dest - stopped"
   if [ "$private" = "yes" ]; then chmod go-rwx "$dest"; fi
+}
+
+# write the planned files of one tier.
+restore_files() {
+  local from="$1" work="$2" private_list="$3" rel
+  : > "$work.private"
+  if [ -s "$private_list" ]; then
+    cat "$work.new" "$work.over" | LC_ALL=C sort | LC_ALL=C comm -12 - "$private_list" > "$work.private"
+  fi
+  if [ -s "$work.private" ]; then
+    grep -vxFf "$work.private" "$work.new" > "$work.batch" || true
+    grep -vxFf "$work.private" "$work.over" > "$work.over2" || true
+  else
+    cp "$work.new" "$work.batch"
+    cp "$work.over" "$work.over2"
+  fi
+  copy_files "$from" "$HOME" "$work.batch" || die "could not write your files - stopped"
+  while IFS= read -r rel; do restore_file "$from/$rel" "$rel" "no"; done < "$work.over2"
+  while IFS= read -r rel; do restore_file "$from/$rel" "$rel" "yes"; done < "$work.private"
 }
 
 cmd_restore() {
@@ -2086,7 +2233,8 @@ cmd_restore() {
 
   RESTORE_BACKUP_DIR="$VAULT_DIR/.state/restore-backup-$(date -u +%Y%m%dT%H%M%SZ)"
   local plain_dir="$VAULT_DIR/vault/plain" private_list="$VAULT_DIR/vault/plain.private"
-  local stage="$VAULT_DIR/.state/tmp/restore.$$" plain_files_list secret_files_list
+  local stage="$VAULT_DIR/.state/tmp/restore.$$" work="$VAULT_DIR/.state/tmp/restore-plan.$$" plain_files_list secret_files_list
+  register_cleanup "$work"
   plain_files_list="$stage.plain"
   secret_files_list="$stage.secrets"
   register_cleanup "$stage"
@@ -2109,10 +2257,10 @@ cmd_restore() {
     ( cd "$stage" && find . \( -type f -o -type l \) | sed 's#^\./##' | LC_ALL=C sort ) > "$secret_files_list"
   fi
 
-  local rel
   PLAN_NEW=(); PLAN_OVERWRITE=(); PLAN_BLOCKED=(); PLAN_UNCHANGED=0
-  while IFS= read -r rel; do plan_file "$plain_dir/$rel" "$rel" ""; done < "$plain_files_list"
-  while IFS= read -r rel; do plan_file "$stage/$rel" "$rel" " (secret)"; done < "$secret_files_list"
+  mkdir -p "$stage" "$work"
+  plan_files "$plain_dir" "$plain_files_list" "$work/plain" ""
+  plan_files "$stage" "$secret_files_list" "$work/secrets" " (secret)"
 
   info "restore plan:"
   local plan_cap=40
@@ -2135,15 +2283,8 @@ cmd_restore() {
     confirm "Proceed with restore into $HOME?" || { info "aborted"; return 1; }
   fi
 
-  local private
-  while IFS= read -r rel; do
-    private="no"
-    grep -qxF -- "$rel" "$private_list" 2>/dev/null && private="yes"
-    restore_file "$plain_dir/$rel" "$rel" "$private"
-  done < "$plain_files_list"
-  while IFS= read -r rel; do
-    restore_file "$stage/$rel" "$rel" "yes"
-  done < "$secret_files_list"
+  restore_files "$plain_dir" "$work/plain" "$private_list"
+  restore_files "$stage" "$work/secrets" "$secret_files_list"
 
   if [ -s "$secret_files_list" ] && [ -d "$HOME/.ssh" ]; then
     chmod 700 "$HOME/.ssh"

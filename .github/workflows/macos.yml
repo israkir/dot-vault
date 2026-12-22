@@ -1,0 +1,42 @@
+# The suite on macOS: bash 3.2 and the BSD tools behave differently enough
+# from Linux to need a run of their own.
+#
+# Separate from ci.yml because macOS runners are scarce. When GitHub has none
+# free it cancels the job after 15 minutes and marks the whole run as failed,
+# which should not hide the Linux result. macos-retry.yml tries again.
+name: macOS
+
+on:
+  push:
+    branches: [main]
+    paths: &paths
+      - dotvault
+      - tests/**
+      - .github/workflows/macos.yml
+  pull_request:
+    paths: *paths
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    # Intel on purpose: the shortage is in the arm64 pool behind macos-latest,
+    # and a shell script does not care about the CPU.
+    runs-on: macos-15-intel
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Tools
+        run: command -v gpg || HOMEBREW_NO_AUTO_UPDATE=1 brew install gnupg
+
+      - name: e2e suite
+        run: ./tests/e2e.sh
