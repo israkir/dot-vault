@@ -402,6 +402,24 @@ EOF
   out="$(dv "$sbox" backup 2>&1)"; rc=$?
   assert_exit 1 "$rc" "backup with a ghp_ token in plain tier must be refused"
   assert_contains "leak-scan found likely secrets" "$out"
+
+  # Paddle keys, assembled at runtime so no key-shaped string lives in this repo
+  local a26 a22 a32 token
+  a26="$(printf 'a%.0s' $(seq 1 26))"
+  a22="$(printf 'B%.0s' $(seq 1 22))"
+  a32="$(printf 'c%.0s' $(seq 1 32))"
+  for token in "pdl_live_apikey_${a26}_${a22}_x1Y" "pdl_sdbx_apikey_${a26}_${a22}_x1Y" "pdl_ntfset_${a26}_${a32}"; do
+    echo "export PADDLE_KEY='$token'" > "$sbox/home/.zshrc"
+    out="$(dv "$sbox" backup 2>&1)"; rc=$?
+    assert_exit 1 "$rc" "backup with a ${token%%_a*} key in plain tier must be refused"
+    assert_contains "leak-scan found likely secrets" "$out"
+  done
+
+  # mentioning a prefix or variable name is not a leak
+  # shellcheck disable=SC2016 # literal $ is the point
+  echo '[ -n "$PADDLE_API_KEY" ] || echo "expected a pdl_live_apikey_... key"' > "$sbox/home/.zshrc"
+  out="$(dv "$sbox" backup 2>&1)"; rc=$?
+  assert_exit 0 "$rc" "a bare Paddle key prefix must not trip the leak-scan"
 }
 
 # ---------------------------------------------------------------------------
