@@ -2,6 +2,13 @@
 
 All notable changes to this project are documented here.
 
+## [Unreleased]
+
+### Added
+
+- Leak-scan patterns for Paddle API keys (`pdl_live_apikey_`,
+  `pdl_sdbx_apikey_`) and webhook secrets (`pdl_ntfset_`).
+
 ## [0.1.0] - 2026-08-02
 
 Initial public release.
