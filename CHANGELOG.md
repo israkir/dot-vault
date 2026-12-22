@@ -4,10 +4,85 @@ All notable changes to this project are documented here.
 
 ## [Unreleased]
 
+### Security
+
+- The integrity tag of the `openssl` backend no longer gives away a fast
+  way to guess the passphrase: its key is now derived with the same PBKDF2
+  cost as the encryption key (`format=2`). Older vaults still open, and the
+  next `backup` upgrades them. Old blobs stay in git history: if your
+  passphrase is weak, run `pass change` and replace the keys themselves.
+- Unknown manifest sections (such as `[secrets]`), entries before the first
+  section and `..` in paths stop the run. Before, files listed under a
+  mistyped section could end up in the readable tier.
+- A file covered by both tiers is only stored encrypted.
+- `PASSPHRASE_CMD` from a cloned vault is shown and confirmed before it
+  runs for the first time.
+- The public-remote check now covers push URLs, SSH host aliases,
+  upper-case host names, trailing slashes and `ssh://` URLs, and runs right
+  before every push.
+- `pass set` no longer passes the passphrase to `security` as an argument,
+  where `ps` could show it. Access tokens in URLs are no longer printed.
+- Leak-scan: more formats (`gho_`/`ghu_`/`ghs_`/`ghr_`, AWS secret keys,
+  npm tokens and passwords, passwords in URLs, `*_PASSWORD=`/`*_TOKEN=`
+  assignments), fewer false alarms, and matches are reported by file and
+  line without printing the secret.
+- Plain files that only you can read stay that way after a `restore`.
+- `.npmrc` is suggested for the secret tier.
+
+### Fixed
+
+- A changed secret could be marked as backed up although it never reached
+  the vault, when the run stopped after encrypting.
+- Commits that failed to push were not retried until something changed.
+- Folders that are git repositories were stored as an empty pointer. Files
+  matched by an ignore rule were left out. A `.gitattributes` file could
+  change line endings.
+- With two machines, a backup on one silently reverted changes made on the
+  other, and backing up a new machine before restoring emptied the vault.
+  See "More than one machine" in the README.
+- A mistyped passphrase re-encrypted the vault with the typo.
+- Trailing comments in the manifest, as shown in the README, were taken as
+  part of the path. Excludes now also match paths and folder names.
+- Symlinked files in the secret tier and symlinked folders were stored as
+  links or left out.
+- Removing all `[secret]` entries left the old archive in the vault.
+- An unreadable file was skipped or ended the run without naming it.
+- A relative `--dir` or `DOTVAULT_DIR` broke scheduled runs, and a vault
+  inside a backed-up folder copied itself.
+- `restore` stopped halfway if a folder was where a file should go. It now
+  checks first and writes nothing.
+- `restore --dry-run` listed identical files as overwritten.
+- `restore` failed if `~/.ssh` is a symlink.
+- `schedule install` failed on Linux with an empty crontab, removed other
+  jobs containing "dotvault", and accepted invalid times.
+- `SIGTERM` was ignored during a backup.
+- Interactive `init` can create a local-only vault, and no longer loops or
+  quits silently.
+- `tests/e2e.sh` removes its sandboxes. They used to pile up in `$TMPDIR`.
+
 ### Added
 
+- `backup --force`, `backup --notify` (used by scheduled runs),
+  `status --exit-code`, `pass change`.
+- `backup` stops before deleting more than half of the plain files (and at
+  least 10).
+- `[scan-ignore]` manifest section.
 - Leak-scan patterns for Paddle API keys (`pdl_live_apikey_`,
   `pdl_sdbx_apikey_`) and webhook secrets (`pdl_ntfset_`).
+
+### Changed
+
+- `ENCRYPTION_BACKEND=auto` keeps the backend of an existing vault and uses
+  `openssl` for a new one, so a vault can be opened on a machine without
+  `gpg` unless you chose `gpg`.
+- `pass test` checks that the passphrase opens the vault, not just that one
+  is stored. `pass set` refuses non-ASCII passphrases, which the Keychain
+  tool does not return unchanged.
+
+### Removed
+
+- The `REMOTE` config setting, which had no effect. Old configs that
+  contain it still load. The remote is git's `origin`.
 
 ## [0.1.0] - 2026-08-02
 

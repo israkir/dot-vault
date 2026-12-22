@@ -14,9 +14,18 @@ KEEP_SANDBOX=1 ./tests/e2e.sh 7   # leave the sandbox on disk to inspect
 ```
 
 Every scenario runs in its own `mktemp -d` sandbox with `HOME`,
-`DOTVAULT_DIR`, and git's config files all pointed inside it - your real
-`$HOME`, vault, Keychain, launchd, and crontab are never touched. See the
-comment at the top of `tests/e2e.sh` for details.
+`DOTVAULT_DIR`, and git's config files all pointed inside it, and with
+stand-ins for `security`, `launchctl`, `crontab`, `osascript` and
+`notify-send` first on `PATH` - your real `$HOME`, vault, Keychain,
+launchd, and crontab are never touched. Run dotvault through the `dv` /
+`dv_as` helpers so that stays true. See the comment at the top of
+`tests/e2e.sh` for details.
+
+Scenarios don't depend on each other, so you can run them in parallel:
+
+```sh
+seq 0 48 | xargs -P 6 -n 1 ./tests/e2e.sh
+```
 
 Also run, if available locally (CI always runs both):
 

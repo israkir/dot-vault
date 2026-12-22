@@ -41,14 +41,15 @@ section for the full picture):
 - a weak or forgotten passphrase - the secret tier is unrecoverable by
   design if you lose the passphrase.
 - your git host itself being compromised in a way that lets an attacker
-  read *encrypted* blobs - they only ever see ciphertext, so this is a
-  confidentiality non-issue by design, not something dotvault needs to
-  additionally defend against.
+  read *encrypted* blobs - they only see ciphertext, so what protects you
+  is the strength of your passphrase. Anything that makes guessing it
+  cheaper than `PBKDF2_ITER` suggests **is** in scope (0.1.0 had such a
+  bug, see the README's "Git history is forever").
 
 ## Git history is forever
 
-This is documented in the README, but bears repeating here: rotating your
-vault passphrase re-encrypts *future* backups, it does not unpublish
+This is documented in the README, but bears repeating here: changing your
+vault passphrase (`dotvault pass change`) re-encrypts *future* backups, it does not unpublish
 ciphertext already pushed to your git host's history. If you believe an SSH
 key (or anything else in the secret tier) was compromised, **rotate the key
 itself** - generate a new one, revoke the old one wherever it was

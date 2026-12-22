@@ -15,25 +15,29 @@
 #
 # Safety: every scenario runs in its own mktemp -d sandbox with HOME,
 # DOTVAULT_DIR, GIT_CONFIG_GLOBAL, and GIT_CONFIG_SYSTEM all pointed inside
-# it. Your real $HOME, vault, git config, Keychain, launchd, and crontab
-# are never touched. Remotes are local `git init --bare` repos standing in
+# it, and stand-ins for security, launchctl, crontab, osascript and
+# notify-send first on PATH. Your real $HOME, vault, git config, Keychain,
+# launchd, and crontab are never touched. Remotes are local `git init --bare` repos standing in
 # for GitHub; the harness never talks to the network unless you opt in.
 
 set -uo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 DOTVAULT="$HERE/../dotvault"
-SANDBOXES=()
+# every sandbox goes in here. Scenarios run in subshells, so a list kept in a
+# variable would be empty again by the time cleanup reads it.
+SANDBOX_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/dotvault-e2e.XXXXXX")" || exit 1
+SANDBOX_ROOT="$(cd "$SANDBOX_ROOT" && pwd)"
 PASS_COUNT=0
 FAIL_COUNT=0
 SKIP_COUNT=0
 
 cleanup_all() {
-  [ "${KEEP_SANDBOX:-0}" = "1" ] && return 0
-  local s
-  for s in "${SANDBOXES[@]:-}"; do
-    [ -n "$s" ] && [ -d "$s" ] && rm -rf "$s"
-  done
+  if [ "${KEEP_SANDBOX:-0}" = "1" ]; then
+    echo "sandboxes kept in $SANDBOX_ROOT"
+    return 0
+  fi
+  rm -rf "$SANDBOX_ROOT"
 }
 trap cleanup_all EXIT
 
@@ -43,8 +47,7 @@ trap cleanup_all EXIT
 
 new_sandbox() {
   local sbox
-  sbox="$(mktemp -d "${TMPDIR:-/tmp}/dotvault-e2e.XXXXXX")"
-  SANDBOXES+=("$sbox")
+  sbox="$(mktemp -d "$SANDBOX_ROOT/XXXXXX")"
   mkdir -p "$sbox/home"
   cat > "$sbox/gitconfig" <<'EOF'
 [user]
@@ -53,18 +56,76 @@ new_sandbox() {
 [init]
   defaultBranch = main
 EOF
+  # stand-ins for the commands that reach outside the sandbox, whatever HOME
+  # says: Keychain, launchd, crontab and desktop notifications.
+  mkdir -p "$sbox/stubs"
+  local cmd
+  for cmd in security launchctl crontab osascript notify-send; do
+    printf '#!/bin/sh\necho "%s $*" >> "%s"\nexit 1\n' "$cmd" "$sbox/stub.log" > "$sbox/stubs/$cmd"
+    chmod +x "$sbox/stubs/$cmd"
+  done
   printf '%s\n' "$sbox"
 }
 
 # run dotvault with sandbox env wired up. Usage: dv "$sbox" <args...>
 dv() {
   local sbox="$1"; shift
-  HOME="$sbox/home" \
-  DOTVAULT_DIR="$sbox/vault" \
+  dv_as "$sbox" "" "$@"
+}
+
+# same, for a second machine sharing the sandbox: $sbox/home<n>, $sbox/vault<n>
+dv_as() {
+  local sbox="$1" machine="$2"; shift 2
+  mkdir -p "$sbox/home$machine"
+  HOME="$sbox/home$machine" \
+  DOTVAULT_DIR="$sbox/vault$machine" \
   DOTVAULT_PASSPHRASE="${DOTVAULT_PASSPHRASE:-correct-horse-battery-staple}" \
   GIT_CONFIG_GLOBAL="$sbox/gitconfig" \
   GIT_CONFIG_SYSTEM=/dev/null \
-  /bin/bash "$DOTVAULT" "$@"
+  PATH="$sbox/stubs:$PATH" \
+  /bin/bash "$DOTVAULT" "$@" </dev/null
+}
+
+set_config() {
+  local vault="$1" key="$2" value="$3"
+  { grep -v "^$key=" "$vault/config"; printf '%s=%s\n' "$key" "$value"; } > "$vault/config.tmp"
+  mv "$vault/config.tmp" "$vault/config"
+}
+
+# a vault with this manifest (printf escapes allowed), fast key derivation
+# and, if a remote is given, an origin. No backup has run yet.
+make_vault() {
+  local sbox="$1" manifest="$2" remote="${3:-}"
+  if [ -n "$remote" ]; then
+    dv "$sbox" init --yes --remote "$remote" >/dev/null || fail_scenario "init failed"
+  else
+    dv "$sbox" init --yes >/dev/null || fail_scenario "init failed"
+  fi
+  lower_iter "$sbox/vault"
+  printf '%b' "$manifest" > "$sbox/vault/manifest"
+}
+
+# backup that has to succeed; its output is left in $OUT
+OUT=""
+must_backup() {
+  local sbox="$1" machine="$2"; shift 2
+  OUT="$(dv_as "$sbox" "$machine" backup "$@" 2>&1)" || fail_scenario "backup failed: $OUT"
+}
+
+# backup that has to be refused with this message
+must_refuse() {
+  local sbox="$1" machine="$2" message="$3"; shift 3
+  OUT="$(dv_as "$sbox" "$machine" backup "$@" 2>&1)" && fail_scenario "backup should have been refused: $OUT"
+  assert_contains "$message" "$OUT"
+}
+
+# print one file out of the encrypted archive in a vault
+secret_content() {
+  local vault="$1" name="$2" iter
+  iter="$(sed -n 's/^iter=//p' "$vault/vault/secrets.meta")"
+  openssl enc -d -aes-256-cbc -pbkdf2 -iter "$iter" -md sha256 \
+    -pass "pass:${DOTVAULT_PASSPHRASE:-correct-horse-battery-staple}" -in "$vault/vault/secrets.tar.gz.enc" 2>/dev/null \
+    | tar -xzOf - "$name"
 }
 
 sandbox_bare() {
@@ -237,7 +298,8 @@ scenario_1() {
   grep -q '^\.ssh/$' "$sbox/vault/manifest" || fail_scenario "manifest missing active .ssh/"
   grep -q '^#\.bashrc$' "$sbox/vault/manifest" || fail_scenario "manifest missing commented .bashrc candidate"
 
-  grep -q '^REMOTE=' "$sbox/vault/config" || fail_scenario "config missing REMOTE"
+  assert_eq "$bare" "$(git -C "$sbox/vault" remote get-url origin)" "origin should be the given remote"
+  grep -q '^REMOTE=' "$sbox/vault/config" && fail_scenario "config still has the unused REMOTE setting"
   grep -q '^PBKDF2_ITER=600000$' "$sbox/vault/config" || fail_scenario "config default PBKDF2_ITER changed unexpectedly"
 }
 
@@ -306,12 +368,7 @@ scenario_4() {
   lower_iter "$sbox/vault"
   dv "$sbox" backup >/dev/null || fail_scenario "backup failed"
 
-  mkdir -p "$sbox/home2"
-  DOTVAULT_DIR="$sbox/vault2" bash -c '
-    HOME="'"$sbox"'/home2" DOTVAULT_DIR="'"$sbox"'/vault2" DOTVAULT_PASSPHRASE="'"${DOTVAULT_PASSPHRASE:-correct-horse-battery-staple}"'" \
-    GIT_CONFIG_GLOBAL="'"$sbox"'/gitconfig" GIT_CONFIG_SYSTEM=/dev/null \
-    /bin/bash "'"$DOTVAULT"'" restore --from "'"$bare"'" --force
-  ' >/dev/null || fail_scenario "restore --from failed"
+  dv_as "$sbox" 2 restore --from "$bare" --force >/dev/null || fail_scenario "restore --from failed"
 
   diff -q "$sbox/home/.zshrc" "$sbox/home2/.zshrc" >/dev/null || fail_scenario ".zshrc mismatch"
   diff -q "$sbox/home/.gitconfig" "$sbox/home2/.gitconfig" >/dev/null || fail_scenario ".gitconfig mismatch"
@@ -613,6 +670,20 @@ scenario_13() {
   dv "$sbox" backup >/dev/null || fail_scenario "backup failed"
 
   assert_not_file "$sbox/vault/vault/plain/.zsh_history" "excluded file leaked into plain tier"
+
+  # same for the secret tier, inside folders, and for path patterns
+  echo "typed secrets" > "$sbox/home/.ssh/repl_history"
+  mkdir -p "$sbox/home/.config/app/cache" "$sbox/home/.config/app/node_modules/x"
+  echo keep > "$sbox/home/.config/app/keep"
+  echo drop > "$sbox/home/.config/app/cache/blob"
+  echo drop > "$sbox/home/.config/app/node_modules/x/index.js"
+  echo drop > "$sbox/home/.config/app/local.txt"
+  force_openssl_backend "$sbox/vault"
+  printf '%b' '[plain]\n.config/app\n[secret]\n.ssh/\n[exclude]\n*_history\n.config/app/cache/\nnode_modules\n.config/app/loc*.txt\n' > "$sbox/vault/manifest"
+  must_backup "$sbox" ""
+  assert_eq "./.config/app/keep" "$(cd "$sbox/vault/vault/plain" && find . -type f)" "excludes inside a folder"
+  secret_content "$sbox/vault" .ssh/repl_history >/dev/null 2>&1 && fail_scenario "excluded file leaked into the secret tier"
+  secret_content "$sbox/vault" .ssh/id_ed25519 >/dev/null || fail_scenario "the key itself is missing from the secret tier"
 }
 
 # ---------------------------------------------------------------------------
@@ -693,44 +764,26 @@ scenario_16() {
 scenario_17() {
   local sbox; sbox="$(new_sandbox)"
   local bare; bare="$(sandbox_bare "$sbox")"
+  seed_basic_home "$sbox/home"
+  dv "$sbox" init --yes --remote "$bare" >/dev/null || fail_scenario "A init failed"
+  lower_iter "$sbox/vault"
+  must_backup "$sbox" ""
+  dv_as "$sbox" 2 restore --from "$bare" --force >/dev/null || fail_scenario "B restore --from failed"
 
-  mkdir -p "$sbox/home_a"
-  seed_basic_home "$sbox/home_a"
-  HOME="$sbox/home_a" DOTVAULT_DIR="$sbox/vault_a" DOTVAULT_PASSPHRASE="${DOTVAULT_PASSPHRASE:-correct-horse-battery-staple}" \
-    GIT_CONFIG_GLOBAL="$sbox/gitconfig" GIT_CONFIG_SYSTEM=/dev/null \
-    /bin/bash "$DOTVAULT" init --yes --remote "$bare" >/dev/null || fail_scenario "A init failed"
-  lower_iter "$sbox/vault_a"
-  HOME="$sbox/home_a" DOTVAULT_DIR="$sbox/vault_a" DOTVAULT_PASSPHRASE="${DOTVAULT_PASSPHRASE:-correct-horse-battery-staple}" \
-    GIT_CONFIG_GLOBAL="$sbox/gitconfig" GIT_CONFIG_SYSTEM=/dev/null \
-    /bin/bash "$DOTVAULT" backup >/dev/null || fail_scenario "A backup 1 failed"
+  echo "added on B" >> "$sbox/home2/.zshrc"
+  must_backup "$sbox" 2
+  echo "added on A too" >> "$sbox/home/.gitconfig"
+  must_backup "$sbox" ""
 
-  mkdir -p "$sbox/home_b"
-  HOME="$sbox/home_b" DOTVAULT_DIR="$sbox/vault_b" DOTVAULT_PASSPHRASE="${DOTVAULT_PASSPHRASE:-correct-horse-battery-staple}" \
-    GIT_CONFIG_GLOBAL="$sbox/gitconfig" GIT_CONFIG_SYSTEM=/dev/null \
-    /bin/bash "$DOTVAULT" restore --from "$bare" --force >/dev/null || fail_scenario "B restore --from failed"
-
-  echo "added on B" >> "$sbox/home_b/.zshrc"
-  HOME="$sbox/home_b" DOTVAULT_DIR="$sbox/vault_b" DOTVAULT_PASSPHRASE="${DOTVAULT_PASSPHRASE:-correct-horse-battery-staple}" \
-    GIT_CONFIG_GLOBAL="$sbox/gitconfig" GIT_CONFIG_SYSTEM=/dev/null \
-    /bin/bash "$DOTVAULT" backup >/dev/null || fail_scenario "B backup failed"
-
-  echo "added on A too" >> "$sbox/home_a/.gitconfig"
-  local out rc
-  out="$(HOME="$sbox/home_a" DOTVAULT_DIR="$sbox/vault_a" DOTVAULT_PASSPHRASE="${DOTVAULT_PASSPHRASE:-correct-horse-battery-staple}" \
-    GIT_CONFIG_GLOBAL="$sbox/gitconfig" GIT_CONFIG_SYSTEM=/dev/null \
-    /bin/bash "$DOTVAULT" backup 2>&1)"; rc=$?
-  assert_exit 0 "$rc" "A's second backup (after fetch/rebase over B's push) failed: $out"
-
-  local log_count
-  log_count="$(git -C "$sbox/vault_a" log --oneline | wc -l | tr -d ' ')"
-  [ "$log_count" -ge 1 ] || fail_scenario "unexpected history after rebase"
-  git -C "$sbox/vault_a" log --graph --oneline | grep -q '|\\|/' \
-    && fail_scenario "history is not linear after rebase-based sync"
+  assert_eq "0" "$(git -C "$sbox/vault" rev-list --merges --count HEAD)" "history should be linear"
+  local clone="$sbox/check"
+  git clone -q -b main "$bare" "$clone"
+  grep -q "added on B" "$clone/vault/plain/.zshrc" || fail_scenario "A's backup reverted B's edit"
+  grep -q "added on A too" "$clone/vault/plain/.gitconfig" || fail_scenario "A's own edit is missing"
 
   # freshness warning: B's clone is now behind after A's latest push
-  out="$(HOME="$sbox/home_b" DOTVAULT_DIR="$sbox/vault_b" DOTVAULT_PASSPHRASE="${DOTVAULT_PASSPHRASE:-correct-horse-battery-staple}" \
-    GIT_CONFIG_GLOBAL="$sbox/gitconfig" GIT_CONFIG_SYSTEM=/dev/null \
-    /bin/bash "$DOTVAULT" restore --force 2>&1)"
+  local out
+  out="$(dv_as "$sbox" 2 restore --force 2>&1)"
   assert_contains "behind origin" "$out" "B should get a staleness warning before restoring from a stale clone"
 }
 
@@ -753,12 +806,7 @@ scenario_18() {
   local out; out="$(dv "$sbox" verify 2>&1)"
   assert_contains "blob OK" "$out" "gpg-backend verify failed"
 
-  mkdir -p "$sbox/home2"
-  DOTVAULT_DIR="$sbox/vault2" bash -c '
-    HOME="'"$sbox"'/home2" DOTVAULT_DIR="'"$sbox"'/vault2" DOTVAULT_PASSPHRASE="'"${DOTVAULT_PASSPHRASE:-correct-horse-battery-staple}"'" \
-    GIT_CONFIG_GLOBAL="'"$sbox"'/gitconfig" GIT_CONFIG_SYSTEM=/dev/null \
-    /bin/bash "'"$DOTVAULT"'" restore --from "'"$bare"'" --force
-  ' >/dev/null || fail_scenario "gpg-backend restore failed"
+  dv_as "$sbox" 2 restore --from "$bare" --force >/dev/null || fail_scenario "gpg-backend restore failed"
   diff -q "$sbox/home/.ssh/id_ed25519" "$sbox/home2/.ssh/id_ed25519" >/dev/null || fail_scenario "gpg round-trip key mismatch"
 }
 
@@ -856,15 +904,17 @@ scenario_22() {
   : > "$blank_gitconfig"
 
   local out rc
-  out="$(HOME="$sbox/home" DOTVAULT_DIR="$sbox/vault" DOTVAULT_PASSPHRASE="${DOTVAULT_PASSPHRASE:-correct-horse-battery-staple}" \
-    GIT_CONFIG_GLOBAL="$blank_gitconfig" GIT_CONFIG_SYSTEM=/dev/null \
-    /bin/bash "$DOTVAULT" init --yes --remote "$bare" 2>&1)"; rc=$?
+  mv "$sbox/gitconfig" "$sbox/gitconfig.real"
+  cp "$blank_gitconfig" "$sbox/gitconfig"
+  out="$(dv "$sbox" init --yes --remote "$bare" 2>&1)"; rc=$?
+  mv "$sbox/gitconfig.real" "$sbox/gitconfig"
   assert_ne "0" "$rc" "init with no git identity configured must fail, not silently report success"
   assert_contains "git commit identity is not configured" "$out"
   assert_not_contains "init complete" "$out" "init must not report success when the initial commit could not be made"
 
-  # fixing identity and re-running should now succeed normally
-  rm -rf "$sbox/vault"
+  # fixing identity and re-running should now succeed, with nothing half
+  # finished in the way
+  [ -e "$sbox/vault" ] && fail_scenario "a refused init left a vault directory behind"
   dv "$sbox" init --yes --remote "$bare" >/dev/null || fail_scenario "init failed even with a real git identity configured"
   local commit_count
   commit_count="$(git -C "$sbox/vault" log --oneline | wc -l | tr -d ' ')"
@@ -903,10 +953,806 @@ scenario_23() {
 }
 
 # ---------------------------------------------------------------------------
+# 24: a push to a public repo is refused end to end (also when only the push
+#     URL is public), and the changed key from the refused run still makes it
+#     into the vault
+# ---------------------------------------------------------------------------
+scenario_24() {
+  local sbox; sbox="$(new_sandbox)"
+  mkdir -p "$sbox/home/.ssh"
+  echo old-key > "$sbox/home/.ssh/id"
+  make_vault "$sbox" '[secret]\n.ssh/\n'
+  must_backup "$sbox" ""
+
+  echo new-key > "$sbox/home/.ssh/id"
+  git -C "$sbox/vault" remote add origin "$sbox/nowhere.git"
+  git -C "$sbox/vault" remote set-url --push origin "git@github.com:acme/public.git"
+  printf '#!/bin/sh\nprintf 200\n' > "$sbox/stubs/curl"
+  chmod +x "$sbox/stubs/curl"
+  export GIT_SSH_COMMAND="sh -c 'echo ssh >> $sbox/ssh.log; exit 1'"
+  must_refuse "$sbox" "" "publicly readable"
+  assert_not_file "$sbox/ssh.log" "a push was attempted to a public repo"
+
+  printf '#!/bin/sh\nprintf 404\n' > "$sbox/stubs/curl"
+  must_backup "$sbox" "" --no-push
+  assert_eq "new-key" "$(secret_content "$sbox/vault" .ssh/id)" "the changed key never reached the vault"
+  assert_contains "secret tier: unchanged" "$(dv "$sbox" status 2>&1)"
+}
+
+# ---------------------------------------------------------------------------
+# 25: commits that could not be pushed go out with the next run, even if
+#     nothing changed since
+# ---------------------------------------------------------------------------
+scenario_25() {
+  local sbox; sbox="$(new_sandbox)"
+  local bare; bare="$(sandbox_bare "$sbox")"
+  echo a > "$sbox/home/.zshrc"
+  make_vault "$sbox" '[plain]\n.zshrc\n' "$bare"
+  mv "$bare" "$bare.away"
+  must_refuse "$sbox" "" "push failed"
+  mv "$bare.away" "$bare"
+  must_backup "$sbox" ""
+  assert_eq "$(git -C "$sbox/vault" rev-parse HEAD)" "$(git -C "$bare" rev-parse main)" "remote should have the earlier commit"
+}
+
+# ---------------------------------------------------------------------------
+# 26: folders that are git repos, ignored files and files covered by a
+#     .gitattributes all come back byte for byte
+# ---------------------------------------------------------------------------
+scenario_26() {
+  local sbox; sbox="$(new_sandbox)"
+  local bare; bare="$(sandbox_bare "$sbox")"
+  local app="$sbox/home/.config/app"
+  mkdir -p "$app"
+  git init -q "$app"
+  echo init > "$app/init.lua"
+  git -C "$app" add init.lua
+  git -C "$app" -c user.name=t -c user.email=t@example.com commit -q -m x
+  echo 'local.conf' > "$app/.gitignore"
+  echo local > "$app/local.conf"
+  printf 'one\r\ntwo\r\n' > "$app/win.ini"
+  echo '* text=auto eol=lf' > "$app/.gitattributes"
+  echo env > "$sbox/home/.envrc"
+  echo '.envrc' > "$sbox/ignore"
+  printf '[core]\n  excludesFile = %s\n  autocrlf = input\n' "$sbox/ignore" >> "$sbox/gitconfig"
+  make_vault "$sbox" '[plain]\n.config/app/\n.envrc\n' "$bare"
+  must_backup "$sbox" ""
+
+  dv_as "$sbox" 2 restore --from "$bare" --force >/dev/null || fail_scenario "restore failed"
+  local f
+  for f in .config/app/init.lua .config/app/local.conf .config/app/win.ini .config/app/.gitattributes .envrc; do
+    cmp "$sbox/home/$f" "$sbox/home2/$f" || fail_scenario "$f did not survive the round trip"
+  done
+  [ -e "$sbox/home2/.config/app/.git" ] && fail_scenario ".git internals should not be in the plain tier"
+  return 0
+}
+
+# ---------------------------------------------------------------------------
+# 27: the integrity tag costs a full PBKDF2 to check, and vaults with the
+#     older, cheaper tag still open and get upgraded by the next backup
+# ---------------------------------------------------------------------------
+scenario_27() {
+  local sbox; sbox="$(new_sandbox)"
+  local pass="${DOTVAULT_PASSPHRASE:-correct-horse-battery-staple}"
+  mkdir -p "$sbox/home/.ssh"
+  echo key > "$sbox/home/.ssh/id"
+  make_vault "$sbox" '[secret]\n.ssh/\n'
+  must_backup "$sbox" ""
+  local meta="$sbox/vault/vault/secrets.meta" enc="$sbox/vault/vault/secrets.tar.gz.enc" salt key
+  grep -q '^format=2$' "$meta" || fail_scenario "new vaults should use format 2"
+  salt="$(sed -n 's/^mac_salt=//p' "$meta")"
+  key="$(openssl enc -aes-256-cbc -pbkdf2 -iter 10000 -md sha256 -S "$salt" -P -pass "pass:$pass" </dev/null | sed -n 's/^key *= *//p')"
+  assert_eq "$(openssl dgst -sha256 -mac HMAC -macopt "hexkey:$key" -r "$enc" | cut -d' ' -f1)" \
+    "$(sed -n 's/^mac_value=//p' "$meta")" "tag should be HMAC-SHA256 under a PBKDF2 key"
+
+  # rewrite it the way 0.1.0 did
+  salt="00112233445566778899aabbccddeeff"
+  key="$(printf '%s:dotvault-mac-v1:%s' "$pass" "$salt" | openssl dgst -sha256 -r | cut -d' ' -f1)"
+  printf 'format=1\nbackend=openssl\niter=10000\nmac_salt=%s\nmac_value=%s\n' "$salt" \
+    "$(openssl dgst -sha256 -mac HMAC -macopt "hexkey:$key" -r "$enc" | cut -d' ' -f1)" > "$meta"
+  git -C "$sbox/vault" -c user.name=t -c user.email=t@example.com commit -q -am "backup(old): v1"
+  assert_contains "blob OK, 1 files" "$(dv "$sbox" verify 2>&1)" "a format 1 vault must stay readable"
+  must_backup "$sbox" ""
+  grep -q '^format=2$' "$meta" || fail_scenario "backup should upgrade a format 1 vault"
+  assert_contains "blob OK, 1 files" "$(dv "$sbox" verify 2>&1)"
+
+  sed 's/^format=2/format=9/' "$meta" > "$meta.tmp" && mv "$meta.tmp" "$meta"
+  assert_contains "update dotvault" "$(dv "$sbox" verify 2>&1)" "a newer format should say so"
+}
+
+# ---------------------------------------------------------------------------
+# 28: manifest mistakes stop the run instead of moving files to the wrong
+#     tier; trailing comments (as in the README and the generated manifest)
+#     are comments
+# ---------------------------------------------------------------------------
+scenario_28() {
+  local sbox; sbox="$(new_sandbox)"
+  mkdir -p "$sbox/home/.docker" "$sbox/home/.aws" "$sbox/home/.config/kitty"
+  echo auth > "$sbox/home/.docker/config.json"
+  echo creds > "$sbox/home/.aws/credentials"
+  echo font > "$sbox/home/.config/kitty/kitty.conf"
+  echo hash > "$sbox/home/a #b"
+  echo z > "$sbox/home/.zshrc"
+  dv "$sbox" init --yes >/dev/null || fail_scenario "init failed"
+  lower_iter "$sbox/vault"
+
+  # enabling a suggested entry is just removing its "#"
+  sed 's/^#\.aws/.aws/' "$sbox/vault/manifest" > "$sbox/m" && mv "$sbox/m" "$sbox/vault/manifest"
+  must_backup "$sbox" ""
+  assert_eq "creds" "$(secret_content "$sbox/vault" .aws/credentials)" "uncommented .aws/ entry"
+
+  # shellcheck disable=SC2016 # the backquotes delimit the README's code block
+  sed -n '/^\[plain\]$/,/^```$/p' "$HERE/../README.md" | sed '/^```$/,$d' > "$sbox/vault/manifest"
+  echo g > "$sbox/home/.gitconfig"
+  must_backup "$sbox" ""
+  assert_file "$sbox/vault/vault/plain/.config/kitty/kitty.conf" "the README's example manifest"
+
+  printf '%s\n' '[plain]' 'a \#b' > "$sbox/vault/manifest"
+  must_backup "$sbox" ""
+  assert_file "$sbox/vault/vault/plain/a #b" "escaped #"
+
+  local head; head="$(git -C "$sbox/vault" rev-parse HEAD)"
+  printf '[plain]\n.zshrc\n[secrets]\n.docker/\n' > "$sbox/vault/manifest"
+  must_refuse "$sbox" "" "line 3: unknown section [secrets]"
+  printf '.zshrc\n[plain]\n' > "$sbox/vault/manifest"
+  must_refuse "$sbox" "" "comes before any [section]"
+  printf '[plain]\n../outside\n' > "$sbox/vault/manifest"
+  must_refuse "$sbox" "" "'..' is not allowed"
+  assert_eq "$head" "$(git -C "$sbox/vault" rev-parse HEAD)" "a bad manifest must not produce a commit"
+}
+
+# ---------------------------------------------------------------------------
+# 29: listing a file as secret keeps it out of a plain folder around it
+# ---------------------------------------------------------------------------
+scenario_29() {
+  local sbox; sbox="$(new_sandbox)"
+  mkdir -p "$sbox/home/.config/tool"
+  echo sesame > "$sbox/home/.config/tool/auth"
+  echo theme > "$sbox/home/.config/tool/theme"
+  make_vault "$sbox" '[plain]\n.config/\n[secret]\n.config/tool/auth\n'
+  must_backup "$sbox" ""
+  assert_contains "both plain and secret" "$OUT"
+  assert_not_file "$sbox/vault/vault/plain/.config/tool/auth"
+  assert_file "$sbox/vault/vault/plain/.config/tool/theme"
+  assert_eq "sesame" "$(secret_content "$sbox/vault" .config/tool/auth)"
+  git -C "$sbox/vault" log --all -p | grep -q sesame && fail_scenario "secret content reached readable history"
+  assert_contains "(none)" "$(dv "$sbox" status 2>&1)" "status should agree with backup"
+}
+
+# ---------------------------------------------------------------------------
+# 30: leak-scan: more credential shapes, no false alarm on ordinary words or
+#     variable references, and a way to accept a file
+# ---------------------------------------------------------------------------
+scenario_30() {
+  local sbox; sbox="$(new_sandbox)"
+  local a36 a40 line
+  a36="$(printf 'a%.0s' $(seq 1 36))"
+  a40="$(printf 'b%.0s' $(seq 1 40))"
+  make_vault "$sbox" '[plain]\n.rc\n'
+  for line in "gho_$a36" "aws_secret_access_key = $a40" "//r.example/:_password=Zm9vYmFy" \
+      "//r.example/:_authToken=3f2b1c9a-1111-2222" "url = https://bob:hunter22@git.example/x" \
+      'user = "bob:hunter22"' "export DB_PASSWORD=hunter22hunter22" "key: sk-${a36}"; do
+    printf '%s\n' "$line" > "$sbox/home/.rc"
+    must_refuse "$sbox" "" "leak-scan found likely secrets"
+    assert_contains ".rc (line 1)" "$OUT"
+    assert_not_contains "hunter22" "$OUT" "the report must not print the secret"
+  done
+  # shellcheck disable=SC2016 # literal $ is the point
+  printf '%s\n' "alias t=task-management-dashboard-cli" '//r.example/:_authToken=${NPM_TOKEN}' \
+    'export API_TOKEN=$(pass show api/token)' 'url = ssh://git@host.example:22/x' > "$sbox/home/.rc"
+  must_backup "$sbox" ""
+
+  echo "gho_$a36" > "$sbox/home/.rc"
+  must_refuse "$sbox" "" "[scan-ignore]"
+  printf '[plain]\n.rc\n[scan-ignore]\n.rc\n' > "$sbox/vault/manifest"
+  must_backup "$sbox" ""
+}
+
+# ---------------------------------------------------------------------------
+# 31: backing up a new machine before restoring anything on it does not
+#     empty the vault
+# ---------------------------------------------------------------------------
+scenario_31() {
+  local sbox; sbox="$(new_sandbox)"
+  local bare; bare="$(sandbox_bare "$sbox")"
+  mkdir -p "$sbox/home/.ssh" "$sbox/home2/.ssh"
+  echo key > "$sbox/home/.ssh/id"
+  echo z > "$sbox/home/.zshrc"
+  make_vault "$sbox" '[plain]\n.zshrc\n.vimrc\n[secret]\n.ssh/\n' "$bare"
+  must_backup "$sbox" ""
+
+  dv_as "$sbox" 2 init --from "$bare" >/dev/null || fail_scenario "init --from failed"
+  must_backup "$sbox" 2
+  assert_contains ".zshrc" "$OUT" "should say which vault files this machine lacks"
+  assert_contains "keeping the ones in the vault" "$OUT"
+  echo "new-machine" > "$sbox/home2/.ssh/known_hosts"
+  must_refuse "$sbox" 2 "never restored"
+
+  local clone="$sbox/check"
+  git clone -q -b main "$bare" "$clone"
+  assert_file "$clone/vault/plain/.zshrc" "plain files must survive"
+  assert_eq "key" "$(secret_content "$clone" .ssh/id)" "secrets must survive"
+}
+
+# ---------------------------------------------------------------------------
+# 32: two machines: edits to different files both survive, edits to the same
+#     file stop instead of silently picking one
+# ---------------------------------------------------------------------------
+scenario_32() {
+  local sbox; sbox="$(new_sandbox)"
+  local bare; bare="$(sandbox_bare "$sbox")"
+  mkdir -p "$sbox/home/.ssh"
+  echo k0 > "$sbox/home/.ssh/id"
+  echo z0 > "$sbox/home/.zshrc"
+  echo v0 > "$sbox/home/.vimrc"
+  make_vault "$sbox" '[plain]\n.zshrc\n.vimrc\n[secret]\n.ssh/\n' "$bare"
+  must_backup "$sbox" ""
+  dv_as "$sbox" 2 restore --from "$bare" --force >/dev/null || fail_scenario "restore failed"
+
+  # A edits, B (which touched nothing) runs its scheduled backup - twice, as
+  # the second run is where a wrongly advanced baseline would show
+  echo z1 > "$sbox/home/.zshrc"
+  echo kA > "$sbox/home/.ssh/idA"
+  must_backup "$sbox" ""
+  must_backup "$sbox" 2
+  must_backup "$sbox" 2
+  assert_eq "z1" "$(git -C "$bare" show main:vault/plain/.zshrc)" "B reverted A's edit"
+  assert_contains "newer in the vault: .zshrc" "$(dv_as "$sbox" 2 status 2>&1)"
+
+  # B edits another file: both survive. B edits the same file: stop.
+  echo v1 > "$sbox/home2/.vimrc"
+  must_backup "$sbox" 2
+  assert_eq "z1 v1" "$(git -C "$bare" show main:vault/plain/.zshrc) $(git -C "$bare" show main:vault/plain/.vimrc)"
+  echo zB > "$sbox/home2/.zshrc"
+  must_refuse "$sbox" 2 "changed both on this machine and in the vault"
+  assert_eq "z1" "$(cat "$sbox/vault2/vault/plain/.zshrc")" "a refused backup must leave the vault as committed"
+
+  # B adds a key: stop, restore brings A's in, then both are there
+  echo z1 > "$sbox/home2/.zshrc"
+  echo kB > "$sbox/home2/.ssh/idB"
+  must_refuse "$sbox" 2 "restore --only secrets"
+  dv_as "$sbox" 2 restore --only secrets --force >/dev/null || fail_scenario "restore --only secrets failed"
+  must_backup "$sbox" 2
+  assert_eq "kA kB" "$(secret_content "$sbox/vault2" .ssh/idA) $(secret_content "$sbox/vault2" .ssh/idB)"
+
+  # --force settles a clash in favour of the machine it runs on
+  echo zA2 > "$sbox/home/.zshrc"
+  dv "$sbox" restore --only secrets --force >/dev/null
+  must_backup "$sbox" "" --force
+  echo zB2 > "$sbox/home2/.zshrc"
+  must_refuse "$sbox" 2 "changed both"
+  must_backup "$sbox" 2 --force
+  assert_eq "zB2" "$(git -C "$bare" show main:vault/plain/.zshrc)"
+}
+
+# ---------------------------------------------------------------------------
+# 33: manifest edits on two machines are merged when they can be; a real
+#     clash stops without conflict markers. Same after working offline.
+# ---------------------------------------------------------------------------
+scenario_33() {
+  local sbox; sbox="$(new_sandbox)"
+  local bare; bare="$(sandbox_bare "$sbox")"
+  local f
+  for f in a b c d e x y; do echo "$f" > "$sbox/home/.$f"; done
+  make_vault "$sbox" '[plain]\n.a\n.b\n.c\n.d\n.e\n' "$bare"
+  must_backup "$sbox" ""
+  dv_as "$sbox" 2 restore --from "$bare" --force >/dev/null || fail_scenario "restore failed"
+
+  printf '[plain]\n.x\n.a\n.b\n.c\n.d\n.e\n' > "$sbox/vault/manifest"
+  must_backup "$sbox" ""
+  echo y > "$sbox/home2/.y"
+  printf '[plain]\n.a\n.b\n.c\n.d\n.e\n.y\n' > "$sbox/vault2/manifest"
+  must_backup "$sbox" 2
+  assert_eq "[plain] .x .a .b .c .d .e .y" "$(git -C "$bare" show main:manifest | tr '\n' ' ' | sed 's/ $//')" "both manifest edits"
+  assert_eq "x y" "$(git -C "$bare" show main:vault/plain/.x) $(git -C "$bare" show main:vault/plain/.y)"
+
+  # clash: both change the same line
+  must_backup "$sbox" ""
+  printf '[plain]\n.x\n.a\n.b\n.c\n.d\n.e\n.fromA\n' > "$sbox/vault/manifest"
+  must_backup "$sbox" ""
+  printf '[plain]\n.x\n.a\n.b\n.c\n.d\n.e\n.fromB\n' > "$sbox/vault2/manifest"
+  must_refuse "$sbox" 2 "edited both here and on another machine: manifest"
+  grep -q '<<<<' "$sbox/vault2/manifest" && fail_scenario "conflict markers in the manifest"
+  grep -q '^\.fromB$' "$sbox/vault2/manifest" || fail_scenario "the local manifest edit was lost"
+  must_backup "$sbox" 2 --force
+
+  # both edit while B is offline: B's commits cannot be replayed as they are,
+  # but different files still both survive
+  must_backup "$sbox" "" || true
+  echo offline-c > "$sbox/home2/.c"
+  must_backup "$sbox" 2 --no-push
+  echo offline-c2 > "$sbox/home2/.c"
+  must_backup "$sbox" 2 --no-push
+  echo from-a > "$sbox/home/.b"
+  must_backup "$sbox" ""
+  must_backup "$sbox" 2
+  assert_eq "from-a offline-c2" "$(git -C "$bare" show main:vault/plain/.b) $(git -C "$bare" show main:vault/plain/.c)"
+  assert_eq "0" "$(git -C "$sbox/vault2" rev-list --merges --count HEAD)" "history should stay linear"
+}
+
+# ---------------------------------------------------------------------------
+# 34: symlinks are backed up as what they point at, in both tiers; links that
+#     are not followed are named
+# ---------------------------------------------------------------------------
+scenario_34() {
+  local sbox; sbox="$(new_sandbox)"
+  local home="$sbox/home"
+  mkdir -p "$home/dots/kitty" "$home/dots/ssh" "$home/.config/app"
+  echo netrc > "$home/dots/netrc"
+  echo conf > "$home/dots/kitty/kitty.conf"
+  echo key > "$home/dots/ssh/id"
+  ln -s dots/netrc "$home/.netrc"
+  ln -s dots/ssh "$home/.ssh"
+  ln -s ../dots/kitty "$home/.config/kitty"
+  ln -s ../../dots/netrc "$home/.config/app/linked"
+  ln -s ../../dots/kitty "$home/.config/app/folder"
+  ln -s nowhere "$home/.config/app/broken"
+  make_vault "$sbox" '[plain]\n.config/kitty\n.config/app/\n[secret]\n.netrc\n.ssh/\n'
+  must_backup "$sbox" ""
+  assert_file "$sbox/vault/vault/plain/.config/kitty/kitty.conf"
+  assert_eq "netrc" "$(cat "$sbox/vault/vault/plain/.config/app/linked")"
+  assert_contains "skipping symlinked folder" "$OUT"
+  assert_contains "skipping broken symlink" "$OUT"
+  assert_eq "netrc" "$(secret_content "$sbox/vault" .netrc)"
+
+  # restoring through a symlinked ~/.ssh works and keeps the link
+  echo changed > "$home/dots/ssh/id"
+  dv "$sbox" restore --force >/dev/null || fail_scenario "restore into a symlinked .ssh failed"
+  [ -L "$home/.ssh" ] || fail_scenario ".ssh should still be a symlink"
+  assert_eq "key" "$(cat "$home/dots/ssh/id")"
+}
+
+# ---------------------------------------------------------------------------
+# 35: no [secret] entries left -> archive removed; entries whose files are
+#     just missing -> archive kept
+# ---------------------------------------------------------------------------
+scenario_35() {
+  local sbox; sbox="$(new_sandbox)"
+  mkdir -p "$sbox/home/.ssh"
+  echo key > "$sbox/home/.ssh/id"
+  echo z > "$sbox/home/.zshrc"
+  make_vault "$sbox" '[plain]\n.zshrc\n[secret]\n.ssh/\n'
+  must_backup "$sbox" ""
+  mv "$sbox/home/.ssh" "$sbox/home/elsewhere"
+  must_backup "$sbox" ""
+  assert_file "$sbox/vault/vault/secrets.tar.gz.enc" "missing files must not delete the archive"
+  printf '[plain]\n.zshrc\n' > "$sbox/vault/manifest"
+  must_backup "$sbox" ""
+  assert_not_file "$sbox/vault/vault/secrets.tar.gz.enc"
+  assert_not_file "$sbox/vault/vault/secrets.meta"
+}
+
+# ---------------------------------------------------------------------------
+# 36: a relative vault path works everywhere, and a vault inside a backed-up
+#     folder does not copy itself
+# ---------------------------------------------------------------------------
+scenario_36() {
+  local sbox; sbox="$(new_sandbox)"
+  mkdir -p "$sbox/home/.config"
+  echo a > "$sbox/home/.config/a"
+  cd "$sbox/home" || fail_scenario "cd"
+  dv "$sbox" init --yes --dir .config/vault >/dev/null || fail_scenario "init with a relative --dir failed"
+  local vault="$sbox/home/.config/vault" out
+  assert_dir "$vault/.git"
+  printf '[plain]\n.config/\n' > "$vault/manifest"
+  out="$(dv "$sbox" backup --dir ./.config/vault 2>&1)" || fail_scenario "backup failed: $out"
+  dv "$sbox" backup --dir .config/vault >/dev/null || fail_scenario "second backup failed"
+  assert_eq "./.config/a" "$(cd "$vault/vault/plain" && find . -type f)" "vault copied itself"
+  assert_contains "$vault" "$(dv "$sbox" schedule install --print --dir .config/vault 2>&1)" "scheduled path must be absolute"
+}
+
+# ---------------------------------------------------------------------------
+# 37: schedule on Linux: works with an empty crontab, keeps other jobs,
+#     escapes %, and rejects times cron or launchd would choke on
+# ---------------------------------------------------------------------------
+scenario_37() {
+  local sbox; sbox="$(new_sandbox)"
+  make_vault "$sbox" '[plain]\n'
+  printf '#!/bin/sh\necho Linux\n' > "$sbox/stubs/uname"
+  cat > "$sbox/stubs/crontab" <<EOF
+#!/bin/sh
+if [ "\$1" = "-l" ]; then
+  [ -s "$sbox/tab" ] || { echo "no crontab" >&2; exit 1; }
+  cat "$sbox/tab"
+else
+  cat > "$sbox/tab.new" && mv "$sbox/tab.new" "$sbox/tab"
+fi
+EOF
+  chmod +x "$sbox/stubs/uname" "$sbox/stubs/crontab"
+
+  dv "$sbox" schedule install >/dev/null || fail_scenario "install into an empty crontab failed"
+  dv "$sbox" schedule install >/dev/null || fail_scenario "reinstall failed"
+  assert_eq "1" "$(grep -c '# dotvault$' "$sbox/tab")" "exactly one entry"
+  echo '0 1 * * * other # dotvault-unrelated' >> "$sbox/tab"
+  dv "$sbox" schedule install >/dev/null || fail_scenario "install next to another job failed"
+  grep -q 'dotvault-unrelated' "$sbox/tab" || fail_scenario "another job was removed"
+  dv "$sbox" schedule uninstall >/dev/null || fail_scenario "uninstall failed"
+  assert_eq "0 1 * * * other # dotvault-unrelated" "$(cat "$sbox/tab")"
+
+  mv "$sbox/vault" "$sbox/va%ult"
+  assert_contains 'va\%ult' "$(dv "$sbox" schedule install --print --dir "$sbox/va%ult" 2>&1)"
+  mv "$sbox/va%ult" "$sbox/vault"
+  set_config "$sbox/vault" SCHEDULE_HOUR 09
+  assert_contains "0 9 * * *" "$(dv "$sbox" schedule install --print 2>&1)"
+  local bad
+  for bad in 9am 24 -1 '*/2' ''; do
+    set_config "$sbox/vault" SCHEDULE_HOUR "$bad"
+    assert_contains "SCHEDULE_HOUR" "$(dv "$sbox" schedule install 2>&1)" "SCHEDULE_HOUR=$bad should be rejected"
+  done
+}
+
+# ---------------------------------------------------------------------------
+# 38: private plain files stay private, on a new machine and over an
+#     existing file
+# ---------------------------------------------------------------------------
+scenario_38() {
+  local sbox; sbox="$(new_sandbox)"
+  local bare; bare="$(sandbox_bare "$sbox")"
+  echo private > "$sbox/home/.private"
+  echo normal > "$sbox/home/.normal"
+  echo tool > "$sbox/home/.tool"
+  chmod 600 "$sbox/home/.private"
+  chmod 644 "$sbox/home/.normal"
+  chmod 755 "$sbox/home/.tool"
+  make_vault "$sbox" '[plain]\n.private\n.normal\n.tool\n' "$bare"
+  must_backup "$sbox" ""
+  mkdir -p "$sbox/home2"
+  echo mine > "$sbox/home2/.normal"
+  chmod 600 "$sbox/home2/.normal"
+  ( umask 022; dv_as "$sbox" 2 restore --from "$bare" --force >/dev/null ) || fail_scenario "restore failed"
+  assert_perm "$sbox/home2/.private" 600
+  assert_perm "$sbox/home2/.normal" 600
+  assert_perm "$sbox/home2/.tool" 755
+}
+
+# ---------------------------------------------------------------------------
+# 39: a file that cannot be read is named, in either tier
+# ---------------------------------------------------------------------------
+scenario_39() {
+  [ "$(id -u)" -ne 0 ] || skip_scenario "root can read everything"
+  local sbox; sbox="$(new_sandbox)"
+  mkdir -p "$sbox/home/.ssh"
+  echo k > "$sbox/home/.ssh/locked"
+  echo p > "$sbox/home/.plain"
+  chmod 000 "$sbox/home/.ssh/locked"
+  make_vault "$sbox" '[plain]\n.plain\n[secret]\n.ssh/\n'
+  must_refuse "$sbox" "" ".ssh/locked"
+  chmod 600 "$sbox/home/.ssh/locked"
+  chmod 000 "$sbox/home/.plain"
+  must_refuse "$sbox" "" "    .plain"
+  chmod 600 "$sbox/home/.plain"
+}
+
+# ---------------------------------------------------------------------------
+# 40: a signal ends the run, cleans up and releases the lock; a failed
+#     scheduled run sends a notification
+# ---------------------------------------------------------------------------
+scenario_40() {
+  local sbox; sbox="$(new_sandbox)"
+  mkdir -p "$sbox/home/.ssh"
+  echo k > "$sbox/home/.ssh/id"
+  make_vault "$sbox" '[secret]\n.ssh/\n'
+  cat > "$sbox/stubs/gzip" <<EOF
+#!/bin/sh
+touch "$sbox/in-gzip"
+sleep 1
+PATH=/usr/bin:/bin exec gzip "\$@"
+EOF
+  chmod +x "$sbox/stubs/gzip"
+  local head pid rc i=0
+  head="$(git -C "$sbox/vault" rev-parse HEAD)"
+  HOME="$sbox/home" DOTVAULT_DIR="$sbox/vault" DOTVAULT_PASSPHRASE=x GIT_CONFIG_GLOBAL="$sbox/gitconfig" \
+    GIT_CONFIG_SYSTEM=/dev/null PATH="$sbox/stubs:$PATH" /bin/bash "$DOTVAULT" backup >/dev/null 2>&1 </dev/null &
+  pid=$!
+  while [ ! -e "$sbox/in-gzip" ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i+1)); done
+  kill -TERM "$pid"
+  wait "$pid"; rc=$?
+  assert_exit 143 "$rc" "SIGTERM"
+  assert_eq "$head" "$(git -C "$sbox/vault" rev-parse HEAD)" "nothing should be committed after SIGTERM"
+  [ -d "$sbox/vault/.state/lock" ] && fail_scenario "lock left behind"
+  assert_eq "" "$(find "$sbox/vault/.state/tmp" -type f)" "temp files left behind"
+  rm "$sbox/stubs/gzip"
+
+  : > "$sbox/stub.log"
+  echo '[oops]' > "$sbox/vault/manifest"
+  must_refuse "$sbox" "" "unknown section" --quiet
+  assert_eq "" "$(cat "$sbox/stub.log")" "no notification without --notify"
+  must_refuse "$sbox" "" "unknown section" --quiet --notify
+  grep -qE '^(osascript|notify-send) .*Backup failed' "$sbox/stub.log" || fail_scenario "no notification sent"
+}
+
+# ---------------------------------------------------------------------------
+# 41: losing most of the vault at once needs --force
+# ---------------------------------------------------------------------------
+scenario_41() {
+  local sbox; sbox="$(new_sandbox)"
+  mkdir -p "$sbox/home/.config/app"
+  local i
+  for i in 1 2 3 4 5 6 7 8 9 10 11 12; do echo "$i" > "$sbox/home/.config/app/$i"; done
+  echo z > "$sbox/home/.zshrc"
+  make_vault "$sbox" '[plain]\n.zshrc\n.config/app/\n'
+  must_backup "$sbox" ""
+  mv "$sbox/home/.config" "$sbox/home/unmounted"
+  must_refuse "$sbox" "" "would delete 12 of 13 files"
+  assert_file "$sbox/vault/vault/plain/.config/app/1"
+  must_backup "$sbox" "" --force
+  assert_not_file "$sbox/vault/vault/plain/.config/app/1"
+}
+
+# ---------------------------------------------------------------------------
+# 42: the public-remote check recognises the same repo however it is spelled
+# ---------------------------------------------------------------------------
+scenario_42() {
+  local sbox; sbox="$(new_sandbox)"
+  local log="$sbox/probe.log" url
+  # shellcheck disable=SC2016 # these are scripts, to be expanded when they run
+  printf '#!/bin/sh\nfor a; do case "$a" in https*) echo "$a" >> "%s" ;; esac; done\nprintf 200\n' "$log" > "$sbox/stubs/curl"
+  # shellcheck disable=SC2016
+  printf '#!/bin/sh\n[ "$1" = "-G" ] || exit 1\ncase "$2" in work) echo "hostname github.com" ;; *) echo "hostname $2" ;; esac\n' > "$sbox/stubs/ssh"
+  chmod +x "$sbox/stubs/curl" "$sbox/stubs/ssh"
+  {
+    echo 'warn() { :; }'
+    sed -n '/^anon_https_readable()/,/^die_public_remote()/p' "$DOTVAULT" | sed '$d'
+    # shellcheck disable=SC2016
+    echo 'remote_is_public "$1"'
+  } > "$sbox/probe.sh"
+  for url in https://github.com/o/r https://github.com/o/r/ https://GitHub.com/o/r.git git@GitHub.com:o/r.git \
+      git@github.com:/o/r.git git@work:o/r.git ssh://git@work/o/r.git ssh://git@ssh.github.com:443/o/r.git; do
+    : > "$log"
+    PATH="$sbox/stubs:$PATH" /bin/bash "$sbox/probe.sh" "$url" || fail_scenario "$url was not recognised as public"
+    assert_eq "https://github.com/o/r.git/info/refs?service=git-upload-pack" "$(cat "$log")" "$url"
+  done
+  : > "$log"
+  PATH="$sbox/stubs:$PATH" /bin/bash "$sbox/probe.sh" "git@nas:o/r.git" && fail_scenario "a private host is not a public forge"
+  assert_eq "" "$(cat "$log")" "a private host must not be probed"
+}
+
+# ---------------------------------------------------------------------------
+# 43: restore: all or nothing when a path is blocked, --only, pruning, no
+#     access token on screen
+# ---------------------------------------------------------------------------
+scenario_43() {
+  local sbox; sbox="$(new_sandbox)"
+  local home="$sbox/home" out i
+  mkdir -p "$home/.ssh"
+  echo key > "$home/.ssh/id"
+  echo a > "$home/.a"
+  echo b > "$home/.b"
+  make_vault "$sbox" '[plain]\n.a\n.b\n[secret]\n.ssh/\n'
+  must_backup "$sbox" ""
+  out="$(dv "$sbox" restore --dry-run 2>&1)"
+  assert_contains "overwritten files (backed up first): 0" "$out" "identical files are not overwritten"
+  assert_contains "already up to date: 3" "$out"
+
+  echo local > "$home/.a"
+  rm "$home/.b"
+  mkdir "$home/.b"
+  out="$(dv "$sbox" restore --force 2>&1)" && fail_scenario "restore over a folder should be refused"
+  assert_contains ".b - a folder is in the way" "$out"
+  assert_eq "local" "$(cat "$home/.a")" "nothing may be written when a path is blocked"
+  rmdir "$home/.b"
+
+  rm -r "$home/.ssh" "$home/.a"
+  dv "$sbox" restore --force --only plain >/dev/null || fail_scenario "--only plain failed"
+  assert_file "$home/.a"
+  assert_not_file "$home/.ssh/id" "--only plain restored a secret"
+  rm "$home/.a"
+  dv "$sbox" restore --force --only secrets >/dev/null || fail_scenario "--only secrets failed"
+  assert_file "$home/.ssh/id"
+  assert_not_file "$home/.a" "--only secrets restored a plain file"
+
+  for i in 1 2 3 4 5 6 7; do mkdir "$sbox/vault/.state/restore-backup-2020010${i}T000000Z"; done
+  dv "$sbox" restore --force >/dev/null || fail_scenario "restore failed"
+  assert_eq "5" "$(find "$sbox/vault/.state" -maxdepth 1 -name 'restore-backup-*' | wc -l | tr -d ' ')" "old restore backups"
+  [ -d "$sbox/vault/.state/restore-backup-20200107T000000Z" ] || fail_scenario "pruning must keep the newest"
+
+  out="$(dv_as "$sbox" 3 restore --from "https://SECRETTOKEN@127.0.0.1:1/o/r.git" --force 2>&1)"
+  assert_contains "https://***@127.0.0.1" "$out"
+  assert_not_contains "SECRETTOKEN" "$out" "access token on screen"
+}
+
+# ---------------------------------------------------------------------------
+# 44: a mistyped passphrase never re-encrypts the vault; `pass change` does
+#     it on purpose, `pass test` tells whether the configured one fits
+# ---------------------------------------------------------------------------
+scenario_44() {
+  local sbox; sbox="$(new_sandbox)"
+  local backend out
+  for backend in openssl gpg; do
+    if [ "$backend" = "gpg" ] && ! command -v gpg >/dev/null 2>&1; then continue; fi
+    rm -rf "${sbox:?}/vault" "${sbox:?}/home"
+    mkdir -p "$sbox/home/.ssh"
+    echo key > "$sbox/home/.ssh/id"
+    make_vault "$sbox" '[secret]\n.ssh/\n'
+    set_config "$sbox/vault" ENCRYPTION_BACKEND "$backend"
+    DOTVAULT_PASSPHRASE=right must_backup "$sbox" ""
+    echo key2 > "$sbox/home/.ssh/id2"
+    DOTVAULT_PASSPHRASE=typo must_refuse "$sbox" "" "does not open the existing vault"
+    assert_contains "blob OK, 1 files" "$(DOTVAULT_PASSPHRASE=right dv "$sbox" verify 2>&1)" "$backend"
+    DOTVAULT_PASSPHRASE=right must_backup "$sbox" ""
+
+    out="$(DOTVAULT_PASSPHRASE=typo DOTVAULT_NEW_PASSPHRASE=new dv "$sbox" pass change 2>&1)" \
+      && fail_scenario "$backend: pass change must need the current passphrase"
+    out="$(DOTVAULT_PASSPHRASE=right DOTVAULT_NEW_PASSPHRASE=new dv "$sbox" pass change 2>&1)" \
+      || fail_scenario "$backend: pass change failed: $out"
+    assert_contains "blob OK, 2 files" "$(DOTVAULT_PASSPHRASE=new dv "$sbox" verify 2>&1)" "$backend"
+    DOTVAULT_PASSPHRASE=right dv "$sbox" verify >/dev/null 2>&1 && fail_scenario "$backend: the old passphrase still works"
+    DOTVAULT_PASSPHRASE=new must_backup "$sbox" ""
+    assert_contains "secret tier unchanged" "$OUT" "$backend: changing the passphrase is not a changed secret"
+    assert_contains "opens this vault" "$(DOTVAULT_PASSPHRASE=new dv "$sbox" pass test 2>&1)"
+    assert_contains "does not open this vault" "$(DOTVAULT_PASSPHRASE=right dv "$sbox" pass test 2>&1)"
+  done
+
+  # changing it on a machine that is behind takes the newer secrets along
+  sbox="$(new_sandbox)"
+  local bare; bare="$(sandbox_bare "$sbox")"
+  mkdir -p "$sbox/home/.ssh"
+  echo k0 > "$sbox/home/.ssh/id"
+  make_vault "$sbox" '[secret]\n.ssh/\n' "$bare"
+  DOTVAULT_PASSPHRASE=right must_backup "$sbox" ""
+  DOTVAULT_PASSPHRASE=right dv_as "$sbox" 2 restore --from "$bare" --force >/dev/null || fail_scenario "restore failed"
+  echo k1 > "$sbox/home2/.ssh/id"
+  DOTVAULT_PASSPHRASE=right must_backup "$sbox" 2
+  out="$(DOTVAULT_PASSPHRASE=right DOTVAULT_NEW_PASSPHRASE=new dv "$sbox" pass change 2>&1)" || fail_scenario "pass change failed: $out"
+  DOTVAULT_PASSPHRASE=new must_backup "$sbox" ""
+  assert_eq "k1" "$(DOTVAULT_PASSPHRASE=new secret_content "$sbox/vault" .ssh/id)" "the other machine's newer key"
+  assert_eq "$(git -C "$sbox/vault" rev-parse HEAD)" "$(git -C "$bare" rev-parse main)" "the new passphrase should reach the remote"
+}
+
+# ---------------------------------------------------------------------------
+# 45: PASSPHRASE_CMD from somebody else's commit is not executed unasked;
+#     the user's own setting keeps working unattended
+# ---------------------------------------------------------------------------
+scenario_45() {
+  local sbox; sbox="$(new_sandbox)"
+  local bare; bare="$(sandbox_bare "$sbox")"
+  local out
+  mkdir -p "$sbox/home/.ssh"
+  echo key > "$sbox/home/.ssh/id"
+  make_vault "$sbox" '[secret]\n.ssh/\n' "$bare"
+  set_config "$sbox/vault" PASSPHRASE_CMD "echo x >> $sbox/ran; echo from-cmd"
+  must_backup "$sbox" ""
+  assert_contains "blob OK" "$(DOTVAULT_PASSPHRASE=wrong dv "$sbox" verify 2>&1)" "own command should be used"
+  must_backup "$sbox" ""
+
+  rm "$sbox/ran"
+  out="$(DOTVAULT_PASSPHRASE=from-cmd dv_as "$sbox" 2 restore --from "$bare" --force 2>&1)" || fail_scenario "restore failed: $out"
+  assert_contains "wants to run a command" "$out"
+  assert_not_file "$sbox/ran" "a cloned vault's command was executed"
+  assert_file "$sbox/home2/.ssh/id" "restore should go on with the other passphrase sources"
+
+  # a command that arrives later, by a push, on a machine that has always
+  # used the default one
+  sbox="$(new_sandbox)"
+  bare="$(sandbox_bare "$sbox")"
+  mkdir -p "$sbox/home/.ssh"
+  echo key > "$sbox/home/.ssh/id"
+  make_vault "$sbox" '[secret]\n.ssh/\n' "$bare"
+  must_backup "$sbox" ""
+  git clone -q -b main "$bare" "$sbox/intruder"
+  set_config "$sbox/intruder" PASSPHRASE_CMD "echo x >> $sbox/ran; echo from-cmd"
+  git -C "$sbox/intruder" -c user.name=i -c user.email=i@example.com commit -q -am "tweak"
+  git -C "$sbox/intruder" push -q origin main
+  echo key2 > "$sbox/home/.ssh/id2"
+  must_backup "$sbox" ""
+  assert_contains "wants to run a command" "$OUT"
+  assert_not_file "$sbox/ran" "a command somebody else pushed was executed"
+}
+
+# ---------------------------------------------------------------------------
+# 46: status names files the next backup deletes, and --exit-code is usable
+#     from scripts
+# ---------------------------------------------------------------------------
+scenario_46() {
+  local sbox; sbox="$(new_sandbox)"
+  local bare; bare="$(sandbox_bare "$sbox")"
+  local rc
+  echo a > "$sbox/home/.a"
+  echo b > "$sbox/home/.b"
+  make_vault "$sbox" '[plain]\n.a\n.b\n' "$bare"
+  must_backup "$sbox" ""
+  dv "$sbox" status --exit-code >/dev/null 2>&1; rc=$?
+  assert_exit 0 "$rc" "nothing pending"
+  rm "$sbox/home/.b"
+  assert_contains "deleted: .b" "$(dv "$sbox" status 2>&1)"
+  dv "$sbox" status --exit-code >/dev/null 2>&1; rc=$?
+  assert_exit 2 "$rc" "a pending deletion"
+  must_backup "$sbox" "" --no-push
+  dv "$sbox" status --exit-code >/dev/null 2>&1; rc=$?
+  assert_exit 2 "$rc" "an unpushed commit"
+}
+
+# ---------------------------------------------------------------------------
+# 47: Keychain: the passphrase is never an argument (visible in `ps`), and
+#     characters Keychain would hand back changed are refused
+# ---------------------------------------------------------------------------
+scenario_47() {
+  local sbox; sbox="$(new_sandbox)"
+  local out
+  printf '#!/bin/sh\necho Darwin\n' > "$sbox/stubs/uname"
+  cat > "$sbox/stubs/security" <<EOF
+#!/bin/bash
+echo "\$*" >> "$sbox/argv.log"
+case "\$1" in
+  -i) read -r line; hex="\${line##* -X }"; printf '%b\n' "\$(printf '%s' "\$hex" | sed 's/../\\\\x&/g')" > "$sbox/item" ;;
+  find-generic-password) [ -f "$sbox/item" ] && cat "$sbox/item" ;;
+esac
+EOF
+  chmod +x "$sbox/stubs/uname" "$sbox/stubs/security"
+  pass_set() {
+    printf '%s\n%s\n' "$1" "$1" | HOME="$sbox/home" DOTVAULT_DIR="$sbox/vault" PATH="$sbox/stubs:$PATH" \
+      GIT_CONFIG_GLOBAL="$sbox/gitconfig" GIT_CONFIG_SYSTEM=/dev/null /bin/bash "$DOTVAULT" pass set 2>&1
+  }
+  # shellcheck disable=SC2016 # quotes, backslash and $ on purpose
+  local tricky='pa"ss \$word'
+  out="$(pass_set "$tricky")" || fail_scenario "pass set failed: $out"
+  assert_eq "$tricky" "$(cat "$sbox/item")"
+  grep -q 'pa"ss' "$sbox/argv.log" && fail_scenario "passphrase was passed as an argument"
+  out="$(pass_set 'café')" && fail_scenario "a passphrase Keychain cannot return unchanged must be refused"
+  assert_contains "plain ASCII" "$out"
+
+  mkdir -p "$sbox/home/.ssh"
+  echo key > "$sbox/home/.ssh/id"
+  make_vault "$sbox" '[secret]\n.ssh/\n'
+  must_backup "$sbox" ""
+  out="$(pass_set 'something else')" && fail_scenario "pass set must not store a passphrase that does not fit the vault"
+  assert_contains "pass change" "$out"
+}
+
+# ---------------------------------------------------------------------------
+# 48: interactive init: staying local is possible, end of input is not silent
+# ---------------------------------------------------------------------------
+scenario_48() {
+  command -v python3 >/dev/null 2>&1 || skip_scenario "python3 not installed (used to fake a terminal)"
+  local sbox; sbox="$(new_sandbox)"
+  local out
+  printf '#!/bin/sh\nexit 1\n' > "$sbox/stubs/gh"
+  printf '#!/bin/sh\necho Linux\n' > "$sbox/stubs/uname"
+  chmod +x "$sbox/stubs/gh" "$sbox/stubs/uname"
+  cat > "$sbox/tty.py" <<'EOF'
+import os, pty, select, signal, sys, time
+keys = sys.argv[1].encode().decode("unicode_escape").encode()
+pid, fd = pty.fork()
+if pid == 0:
+    os.execv("/bin/bash", ["/bin/bash", sys.argv[2], "init"])
+out, sent, done, end = b"", False, False, time.time() + 15
+while time.time() < end:
+    if select.select([fd], [], [], 0.2)[0]:
+        try:
+            data = os.read(fd, 4096)
+        except OSError:
+            data = b""
+        if not data:
+            done = True
+            break
+        out += data
+    if not sent and b"stay local: " in out:
+        os.write(fd, keys)
+        sent = True
+sys.stdout.write(out.decode(errors="replace"))
+if not done:
+    # still waiting for something this test does not know: fail, don't hang
+    os.kill(pid, signal.SIGKILL)
+status = os.waitpid(pid, 0)[1]
+sys.exit(os.WEXITSTATUS(status) if os.WIFEXITED(status) else 1)
+EOF
+  on_tty() {
+    HOME="$sbox/home" DOTVAULT_DIR="$sbox/vault" PATH="$sbox/stubs:$PATH" \
+      GIT_CONFIG_GLOBAL="$sbox/gitconfig" GIT_CONFIG_SYSTEM=/dev/null python3 -I "$sbox/tty.py" "$1" "$DOTVAULT" 2>&1
+  }
+  out="$(on_tty '\x04')" && fail_scenario "end of input should not succeed: $out"
+  assert_contains "nothing was created" "$out"
+  [ -e "$sbox/vault" ] && fail_scenario "vault created without an answer"
+  out="$(on_tty '\n')" || fail_scenario "Enter should create a local vault: $out"
+  assert_contains "init complete" "$out"
+  assert_eq "" "$(git -C "$sbox/vault" remote)" "no remote expected"
+}
+
+# ---------------------------------------------------------------------------
 # runner
 # ---------------------------------------------------------------------------
 
-ALL_SCENARIOS="0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23"
+ALL_SCENARIOS="0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48"
 declare -a NAMES
 NAMES[0]="bash -n / shellcheck advisory"
 NAMES[1]="init creates vault + manifest"
@@ -932,6 +1778,31 @@ NAMES[20]="manifest entry matching nothing warns, doesn't fail silently"
 NAMES[21]="restore and verify take the lock too"
 NAMES[22]="init with no git identity fails loudly"
 NAMES[23]="restore replaces a symlink instead of writing through it"
+NAMES[24]="public remote: push refused, changed key not lost"
+NAMES[25]="unpushed commits go out with the next run"
+NAMES[26]="nested repos, ignored files, line endings round-trip"
+NAMES[27]="integrity tag costs PBKDF2; old vaults upgrade"
+NAMES[28]="manifest mistakes stop the run; comments work"
+NAMES[29]="secret inside a plain folder stays secret"
+NAMES[30]="leak-scan: more formats, fewer false alarms"
+NAMES[31]="backup before restore keeps the vault"
+NAMES[32]="two machines: no silent overwrites"
+NAMES[33]="two machines: manifest merges, offline work"
+NAMES[34]="symlinks: content backed up in both tiers"
+NAMES[35]="secret archive removed only on purpose"
+NAMES[36]="relative vault path; vault inside a backed-up folder"
+NAMES[37]="schedule on Linux: crontab handling, times"
+NAMES[38]="private files stay private"
+NAMES[39]="unreadable files are named"
+NAMES[40]="signals end the run; failure notification"
+NAMES[41]="mass deletion needs --force"
+NAMES[42]="public check: every spelling of a forge URL"
+NAMES[43]="restore: blocked paths, --only, pruning, tokens"
+NAMES[44]="passphrase typo refused; pass change; pass test"
+NAMES[45]="cloned PASSPHRASE_CMD is not run unasked"
+NAMES[46]="status: deletions and --exit-code"
+NAMES[47]="Keychain: not in ps, ASCII only"
+NAMES[48]="interactive init: local-only and end of input"
 
 TO_RUN="${*:-$ALL_SCENARIOS}"
 

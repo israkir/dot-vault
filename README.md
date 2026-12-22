@@ -4,7 +4,7 @@ Your laptop dies, or gets stolen, or just gets replaced. Now you're on a fresh m
 
 Setting up a new machine - or a VM, or a container, or a box you're handed for two days - shouldn't mean reconstructing your environment from memory and scattered backups. It should be: clone a repo, run one command, done.
 
-`dot-vault` is a zero-dependency backup/restore tool for SSH keys, shell profiles, dotfiles, and terminal configs. One bash script, no language runtime, no package manager - just tools already on your Mac or Linux box (`bash`, `git`, `tar`, `gzip`, `openssl`, `grep`, `find`, `sed`).
+`dot-vault` is a zero-dependency backup/restore tool for SSH keys, shell profiles, dotfiles, and terminal configs. One bash script, no language runtime, no package manager - just tools already on your Mac or Linux box (`bash`, `git`, `tar`, `gzip`, `openssl`, `grep`, `find`, `sed`, `awk`).
 
 **This repo is the tool** and is meant to be public. Your actual dotfiles and keys never live here - `dotvault init` creates a separate **private** vault repo of your own that holds your data.
 
@@ -25,11 +25,12 @@ ln -s "$PWD/dotvault" ~/.local/bin/dotvault
 Or skip the clone and just grab the one file (read it first!):
 
 ```sh
-curl -o ~/.local/bin/dotvault https://raw.githubusercontent.com/israkir/dot-vault/main/dotvault
+mkdir -p ~/.local/bin
+curl -fL -o ~/.local/bin/dotvault https://raw.githubusercontent.com/israkir/dot-vault/main/dotvault
 chmod +x ~/.local/bin/dotvault
 ```
 
-Requires bash (3.2+, the version macOS ships), git, tar, gzip, grep, find, and sed - all standard on macOS and any mainstream Linux distro - plus openssl, which is mandatory (it's also used for hashing/HMAC/change-detection even when the `gpg` encryption backend is selected). `gpg` is an optional extra, only needed if you set `ENCRYPTION_BACKEND=gpg`. Nothing else to install.
+Requires bash (3.2+, the version macOS ships), git, tar, gzip, grep, find, sed, and awk - all standard on macOS and any mainstream Linux distro - plus openssl, which is mandatory (it's also used for hashing/HMAC/change-detection even when the `gpg` encryption backend is selected). `gpg` is an optional extra, only needed if you set `ENCRYPTION_BACKEND=gpg` (or for a vault that already uses it). Nothing else to install.
 
 ## Quickstart
 
@@ -54,7 +55,6 @@ If you already pointed origin at a bad placeholder URL, fix it:
 ```sh
 cd ~/.dotvault
 git remote set-url origin git@github.com:YOUR_GITHUB_USER/dotvault.git
-# set REMOTE= to the same URL in ~/.dotvault/config
 ```
 
 ## New machine bootstrap
@@ -73,18 +73,20 @@ This is the one chicken-and-egg problem worth calling out: your vault repo is pr
    cd ~/.dotvault && git remote set-url origin git@github.com:YOUR_GITHUB_USER/dotvault.git
    ```
 
-**Do step 4 promptly.** Until you do, the token is sitting in plaintext in `~/.dotvault/.git/config` (git stores the full `https://<token>@...` remote URL there). That's an unavoidable side effect of the HTTPS-token bootstrap itself, not a bug - it's exactly why step 1 says to scope the token read-only to just this one repo, and why step 4 exists.
+**Do step 4 promptly.** Until you do, the token is sitting in plaintext in `~/.dotvault/.git/config` (git stores the full `https://<token>@...` remote URL there). That's an unavoidable side effect of the HTTPS-token bootstrap itself, not a bug - it's exactly why step 1 says to scope the token read-only to just this one repo, and why step 4 exists. The token also ends up in your shell history; `dotvault` itself never prints it.
 
 ## Commands
 
 | Command | What it does |
 |---|---|
 | `dotvault init [--dir D] [--remote URL] [--from URL] [--yes]` | Create a new vault (interactive remote setup if `--remote` omitted), or clone an existing one (`--from`). |
-| `dotvault backup [--no-push] [--quiet]` | Rebuild the readable tier, scan for leaked secrets, re-encrypt the secret tier if it changed, commit, push. |
-| `dotvault restore [--from URL] [--dry-run] [--force] [--only plain\|secrets]` | Verify, decrypt, and write files back into `$HOME`. |
-| `dotvault status` | Show drift between `$HOME` and the vault, and git ahead/behind. |
+| `dotvault backup [--no-push] [--force] [--quiet] [--notify]` | Rebuild the readable tier, scan for leaked secrets, re-encrypt the secret tier if it changed, commit, push (including earlier commits that could not be pushed). `--force` settles conflicts with another machine in favour of this one and allows deleting most of the vault. `--notify` shows a desktop notification on failure. |
+| `dotvault restore [--from URL] [--dry-run] [--force] [--only plain\|secrets]` | Verify, decrypt, and write files back into `$HOME`. Lists what it will do and asks first; `--force` skips the question. |
+| `dotvault status [--exit-code]` | Show drift between `$HOME` and the vault, and git ahead/behind. With `--exit-code`, exits 2 if a backup, restore or push is pending. |
 | `dotvault verify` | Prove the secret tier is decryptable without touching `$HOME` (integrity check + listing). |
-| `dotvault pass set\|test` | Store/check your vault passphrase in the macOS Keychain (or get guidance on Linux). |
+| `dotvault pass set` | Store your vault passphrase in the macOS Keychain (or get guidance on Linux). |
+| `dotvault pass change` | Re-encrypt the secret tier with a new passphrase. Reads the new one from `DOTVAULT_NEW_PASSPHRASE` when there is no terminal. |
+| `dotvault pass test` | Check that the configured passphrase opens the vault. |
 | `dotvault schedule install\|uninstall\|status` | Set up a daily automatic backup (launchd on macOS, cron on Linux). |
 | `dotvault version` | Print the version number. |
 | `dotvault help` | Show usage. |
@@ -97,12 +99,13 @@ Your vault repo (**not** this one) looks like:
 
 ```
 ~/.dotvault/
-  config                  # settings: remote, backend, iterations, etc.
+  config                  # settings: backend, iterations, schedule, etc.
   manifest                # what to back up
   vault/
     plain/                # readable mirror of your dotfiles - diffable git history
     secrets.tar.gz.enc     # one encrypted archive for everything sensitive
     secrets.meta           # crypto parameters + integrity tag
+    plain.private          # which plain files are readable only by you (git does not record that)
   .state/                  # gitignored: lock file, tmp files, logs, restore backups
 ```
 
@@ -116,7 +119,7 @@ Two tiers, on purpose: your shell config and editor settings are useful to diff 
 [plain]
 .zshrc
 .gitconfig
-.config/kitty/          # trailing "/" = recursive
+.config/kitty/          # a folder, with everything in it
 
 [secret]
 .ssh/
@@ -127,28 +130,51 @@ Two tiers, on purpose: your shell config and editor settings are useful to diff 
 .DS_Store
 ```
 
-Paths are relative to `$HOME` unless they start with `/`, but **dotvault only backs up paths under `$HOME`** - an absolute path is only valid if it's still under `$HOME` (e.g. `$HOME/.config/foo`). An absolute path that resolves *outside* `$HOME` is a hard error at parse time, naming the offending manifest line, rather than being silently dropped. Excludes apply to both tiers - shell history files and socket files are excluded by default since they're either useless to back up or actively dangerous (shell history often contains secrets typed on the command line).
+`#` starts a comment, on its own line or after a space; write `\#` for a file name that contains ` #`. An unknown section name, an entry before the first section, or a `..` in a path stops the run with the line number, because guessing could put a secret in the readable tier.
+
+- **Excludes** match a file name (`*_history`), a folder name (`node_modules`), or a path relative to `$HOME` (`.config/app/cache/`), in both tiers.
+- **A file under both tiers is treated as secret.** You can list `.config/` as plain and `.config/tool/auth` as secret; the latter stays out of the readable tier.
+- **`.git` folders are skipped** in the plain tier. The files next to them are backed up, but not that repo's history.
+- **Ignore rules don't apply.** What the manifest lists is backed up, whatever a `.gitignore` says.
+- **`[scan-ignore]`** is an optional section naming files the leak-scan should not check, for false alarms.
+
+Paths are relative to `$HOME` unless they start with `/`, but **dotvault only backs up paths under `$HOME`** - an absolute path is only valid if it's still under `$HOME` (e.g. `$HOME/.config/foo`). An absolute path that resolves *outside* `$HOME` is a hard error at parse time, naming the offending manifest line, rather than being silently dropped. Shell history files and socket files are excluded by default since they're either useless to back up or actively dangerous (shell history often contains secrets typed on the command line).
 
 `init` finds `.aws/`, `.gnupg/`, and `.netrc` if present but leaves them commented out with a warning - they're long-lived credentials, worth a deliberate decision rather than an automatic one.
 
-**Symlinks:** if a manifest entry points at a symlink (a common "dotfiles repo + symlinks into `$HOME`" layout), `backup` stores the symlink's *target content* as a regular file - it dereferences on backup, it doesn't back up the link itself. On `restore`, that stored content is written back as a regular file, **replacing** the symlink at that path rather than writing through it into whatever it still points at. If you restore onto a machine where `~/.zshrc` is a symlink into a separate dotfiles repo, that repo's file is left untouched; `~/.zshrc` becomes a plain file with the vaulted content. The restore plan (and `--dry-run`) flags these as `<path> (replaces symlink)` so it's never a surprise.
+**Symlinks:** if a manifest entry is a symlink, or a listed folder contains symlinks to files (a common "dotfiles repo + symlinks into `$HOME`" layout), `backup` stores the symlink's *target content* as a regular file - it dereferences on backup, it doesn't back up the link itself. Symlinks to *folders* found inside a listed folder are not followed; `backup` names them so you can list them separately. On `restore`, that stored content is written back as a regular file, **replacing** the symlink at that path rather than writing through it into whatever it still points at. If you restore onto a machine where `~/.zshrc` is a symlink into a separate dotfiles repo, that repo's file is left untouched; `~/.zshrc` becomes a plain file with the vaulted content. The restore plan (and `--dry-run`) flags these as `<path> (replaces symlink)` so it's never a surprise.
+
+## More than one machine
+
+Point several machines at the same vault with `dotvault init --from <url>` or `dotvault restore --from <url>`. `backup` remembers what this machine last had in common with the vault, and decides per file:
+
+- changed only here: this version goes into the vault
+- changed only on another machine: the vault's version stays, and `backup` tells you to run `dotvault restore` to get it
+- changed in both places: `backup` stops and names the file. Restore the other version, or keep yours with `dotvault backup --force`
+
+The secret tier is one archive, so it counts as one file: if another machine changed any secret and you did too, run `dotvault restore --only secrets` first, then `backup`. Restoring overwrites files of the same name (after saving a copy, see below) but never deletes your additional ones. Deletions don't travel either: a file you delete on one machine stays in the vault while another still has it. To drop it everywhere, remove it from the manifest.
+
+A new machine that has not restored anything yet cannot empty the vault: files it doesn't have are kept. And if a backup would delete more than half of the plain files (and at least 10), it stops unless you pass `--force`.
 
 ## Config
 
-`~/.dotvault/config` is `KEY=VALUE`, one per line, and is **parsed, not sourced** - a tampered clone of your vault can't get arbitrary code execution just by being loaded.
+`~/.dotvault/config` is `KEY=VALUE`, one per line, and is **parsed, not sourced**. The one setting that names a command to run is `PASSPHRASE_CMD`. If you cloned the vault and it isn't the default Keychain command, `dotvault` shows you that command and asks before running it for the first time; without a terminal it is skipped with a warning. That way a tampered vault repo can't run code on your machine unnoticed.
 
 | Key | Default | Meaning |
 |---|---|---|
-| `REMOTE` | (empty) | git remote URL |
 | `BRANCH` | `main` | branch to push/pull |
-| `ENCRYPTION_BACKEND` | `auto` | `auto`, `openssl`, or `gpg` |
+| `ENCRYPTION_BACKEND` | `auto` | `openssl` or `gpg`. `auto` keeps what the vault already uses, and picks `openssl` for a new one |
 | `PBKDF2_ITER` | `600000` | PBKDF2 iterations (openssl backend) |
 | `PASSPHRASE_CMD` | `security find-generic-password -s dot-vault -w` (macOS) | command whose stdout is your passphrase |
 | `AUTO_PUSH` | `yes` | push after a successful commit |
 | `ALLOW_PUBLIC_REMOTE` | `no` | allow pushing to a publicly-readable remote |
-| `SCHEDULE_HOUR` / `SCHEDULE_MINUTE` | `9` / `0` | daily backup time |
+| `SCHEDULE_HOUR` / `SCHEDULE_MINUTE` | `9` / `0` | daily backup time (0-23 / 0-59) |
 
 Passphrase lookup order: `PASSPHRASE_CMD` → `DOTVAULT_PASSPHRASE` env var (for headless/CI use) → interactive prompt. Never accepted as a CLI argument - that would be visible to anyone running `ps` on the machine.
+
+`backup` checks that the passphrase opens the existing vault before it encrypts anything, so a typo can't lock you out. Use `dotvault pass change` for a new passphrase, then store the new one on your other machines too. On macOS, `pass set` accepts plain ASCII only: the Keychain command-line tool returns anything else (`é`, `ü`, …) in a different form than it was stored.
+
+The remote is whatever `git -C ~/.dotvault remote -v` says; change it with `git remote set-url`.
 
 ## Scheduling
 
@@ -158,17 +184,19 @@ dotvault schedule status
 dotvault schedule uninstall
 ```
 
-Installs a `launchd` agent on macOS (`~/Library/LaunchAgents/com.dotvault.backup.plist`) or a crontab entry on Linux. Logs go to `~/.dotvault/.state/log/`.
+Installs a `launchd` agent on macOS (`~/Library/LaunchAgents/com.dotvault.backup.plist`) or a crontab entry on Linux. Logs go to `~/.dotvault/.state/log/`, and a failed run shows a desktop notification (on Linux only if `notify-send` can reach your desktop from cron). Run `schedule install` again after changing the time or moving the script.
 
 ## Threat model
 
 **Protects against:** your git host or its backups being read by someone else, and network eavesdropping in transit. The secret tier is encrypted client-side before it ever leaves your machine - GitHub (or wherever you host the vault) only ever sees ciphertext.
 
-**Does not protect against:** a compromised machine (if someone has a shell on your box while your keys are decrypted or your passphrase is in the Keychain, they have your keys), or a weak/forgotten passphrase. If you forget the passphrase, the secret tier is unrecoverable by design - keep it in a password manager too.
+**Does not protect against:** a compromised machine (if someone has a shell on your box while your keys are decrypted or your passphrase is in the Keychain, they have your keys), or a weak/forgotten passphrase. File *names* and contents in the plain tier are readable to anyone who can read the repo. If you forget the passphrase, the secret tier is unrecoverable by design - keep it in a password manager too.
 
-**Git history is forever.** Rotating your passphrase re-encrypts going forward but does not unpublish old blobs already pushed. If you suspect a key was compromised, rotate the *key itself* (generate a new SSH key, revoke the old one) rather than relying on git history scrubbing, which is unreliable once something has been pushed to a remote you don't fully control.
+**Git history is forever.** Changing your passphrase re-encrypts going forward but does not unpublish old blobs already pushed. If you suspect a key was compromised, rotate the *key itself* (generate a new SSH key, revoke the old one) rather than relying on git history scrubbing, which is unreliable once something has been pushed to a remote you don't fully control.
 
-Every `backup` scans the plain tier for things that look like private keys or common API token formats (`ghp_...`, AWS access keys, Slack tokens, etc.) and refuses to commit if it finds any - misconfiguration (a token pasted into `.zshrc`) is a more realistic failure mode day-to-day than a crypto break. Every push checks whether the remote is anonymously readable and refuses unless you explicitly opt in with `ALLOW_PUBLIC_REMOTE=yes`.
+**Vaults written by 0.1.0 with the `openssl` backend** carry an integrity tag that let someone holding the blob test passphrase guesses far faster than `PBKDF2_ITER` intends. The next `backup` replaces it, but the old blobs stay in your git history. If your passphrase is short or guessable, run `dotvault pass change` *and* replace the keys in the vault.
+
+Every `backup` scans the plain tier for things that look like private keys or common API token formats (`ghp_...`, AWS access keys, Slack tokens, passwords in URLs, etc.) and refuses to commit if it finds any - misconfiguration (a token pasted into `.zshrc`) is a more realistic failure mode day-to-day than a crypto break. It is a safety net, not a guarantee: it only knows common formats. Every push checks whether the remote is anonymously readable (GitHub, GitLab and Bitbucket only; on other hosts, make sure yourself that the repo is private) and refuses unless you explicitly opt in with `ALLOW_PUBLIC_REMOTE=yes`.
 
 Run `dotvault verify` periodically (e.g. right after `backup`) and consider occasionally doing a real `dotvault restore --from <url>` into a scratch `$HOME` - an untested backup isn't a backup.
 
@@ -176,7 +204,7 @@ Run `dotvault verify` periodically (e.g. right after `backup`) and consider occa
 
 `tests/e2e.sh` drives the real `dotvault` binary through real backup/restore flows in disposable `mktemp -d` sandboxes and asserts on what actually happened: files, permissions, git commits, exit codes, messages. It's not unit tests - it's scenario drills, each one answering a "does this actually work, and not corrupt anything" question (idempotence, tamper detection, wrong-passphrase handling, leak-scan, the public-remote guard, concurrent runs, restore safety, spaces in paths, multi-machine sync, and more).
 
-Your real `$HOME`, vault, git config, Keychain, launchd, and crontab are never touched - every scenario points `HOME`, `DOTVAULT_DIR`, and git's config files at its own sandbox, and remotes are local `git init --bare` repos standing in for GitHub. No real network access unless you opt in.
+Your real `$HOME`, vault, git config, Keychain, launchd, and crontab are never touched - every scenario points `HOME`, `DOTVAULT_DIR`, and git's config files at its own sandbox, puts stand-ins for the Keychain, launchd, crontab and notification commands first on `PATH`, and remotes are local `git init --bare` repos standing in for GitHub. No real network access unless you opt in.
 
 ```sh
 tests/e2e.sh                         # run everything
@@ -196,13 +224,13 @@ dotvault init --remote git@github.com:YOUR_GITHUB_USER/dotvault.git
 $EDITOR ~/.dotvault/manifest   # review what got picked up
 dotvault backup --no-push      # commit locally, don't push yet
 dotvault verify                # prove the secret tier decrypts
-dotvault restore --dry-run     # see what a restore would touch - should be nothing new/changed
+dotvault restore --dry-run     # see what a restore would touch - everything should be "already up to date"
 dotvault backup                # now push for real
 ```
 
 ## Roadmap / other backup targets
 
-The vault repo's remote is just a git remote, so any git host works today by changing `REMOTE` - GitLab, Bitbucket, Gitea, self-hosted. Beyond git:
+The vault repo's remote is just a git remote, so any git host works today by changing it with `git remote set-url` - GitLab, Bitbucket, Gitea, self-hosted. Beyond git:
 
 - **rclone** (one optional dependency) to push the vault to S3, Google Drive, Dropbox, B2, etc. - the blob is already encrypted before it leaves your machine, so this is mostly a transport choice.
 - **rsync/scp** to a NAS or server, or just **Syncthing/a USB drive** - the vault is a plain directory on disk.
@@ -210,4 +238,4 @@ The vault repo's remote is just a git remote, so any git host works today by cha
 
 ## Why encrypt-then-MAC?
 
-`openssl enc` has no built-in authentication - garbled or tampered ciphertext just decrypts to garbage (or, in adversarial cases, attacker-controlled plaintext) without any error. `dotvault` computes an HMAC-SHA256 over the ciphertext at encrypt time and verifies it *before* attempting to decrypt anything, so corruption or tampering is caught up front instead of surfacing as a confusing `tar` error mid-extract. The `gpg` backend gets the same property for free from its built-in MDC.
+`openssl enc` has no built-in authentication - garbled or tampered ciphertext just decrypts to garbage (or, in adversarial cases, attacker-controlled plaintext) without any error. `dotvault` computes an HMAC-SHA256 over the ciphertext at encrypt time and verifies it *before* attempting to decrypt anything, so corruption or tampering is caught up front instead of surfacing as a confusing `tar` error mid-extract. The HMAC key is derived from your passphrase with the same PBKDF2 cost as the encryption key (and its own salt), so the tag is no shortcut for guessing the passphrase. The `gpg` backend gets the same property for free from its built-in MDC.

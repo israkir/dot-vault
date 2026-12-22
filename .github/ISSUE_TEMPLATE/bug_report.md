@@ -16,7 +16,7 @@ public issue.
 - OS / distro:
 - `bash --version` (first line):
 - `dotvault version`:
-- Encryption backend (`openssl` or `gpg`, from `~/.dotvault/config`):
+- Encryption backend (`backend=` in `~/.dotvault/vault/secrets.meta`):
 
 ## What happened
 
