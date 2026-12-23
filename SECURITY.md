@@ -44,7 +44,7 @@ section for the full picture):
   read *encrypted* blobs - they only see ciphertext, so what protects you
   is the strength of your passphrase. Anything that makes guessing it
   cheaper than `PBKDF2_ITER` suggests **is** in scope (0.1.0 had such a
-  bug, see the README's "Git history is forever").
+  bug, see the README's "Threat model").
 
 ## Git history is forever
 

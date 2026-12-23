@@ -8,7 +8,7 @@ assignees: ""
 
 **Do not include real secrets, keys, passphrases, or manifest contents that
 reveal sensitive paths.** If this is a security issue (e.g. a way secrets
-could leak), please use [SECURITY.md](../../SECURITY.md) instead of a
+could leak), please use [SECURITY.md](https://github.com/israkir/dot-vault/blob/main/SECURITY.md) instead of a
 public issue.
 
 ## Environment
