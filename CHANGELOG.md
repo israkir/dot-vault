@@ -31,6 +31,9 @@ All notable changes to this project are documented here.
 
 ### Fixed
 
+- Color codes no longer end up in the log of a scheduled run or in piped
+  output: `==>`, `!!` and `ERROR:` are colored only on a terminal, and not
+  at all when `NO_COLOR` is set or `TERM` is `dumb`.
 - A changed secret could be marked as backed up although it never reached
   the vault, when the run stopped after encrypting.
 - Commits that failed to push were not retried until something changed.

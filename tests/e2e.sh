@@ -89,7 +89,15 @@ dv_as() {
   GIT_CONFIG_GLOBAL="$sbox/gitconfig" \
   GIT_CONFIG_SYSTEM=/dev/null \
   PATH="$sbox/stubs:$PATH" \
-  /bin/bash "$DOTVAULT" "$@" </dev/null
+  ${DV_ON_TERMINAL:+on_terminal} /bin/bash "$DOTVAULT" "$@" </dev/null
+}
+
+# gives a command a terminal as its output; DV_ON_TERMINAL=1 runs dv through it
+on_terminal() {
+  case "$(uname -s)" in
+    Darwin) script -q /dev/null "$@" ;;
+    *) script -qec "$(printf '%q ' "$@")" /dev/null ;;
+  esac
 }
 
 set_config() {
@@ -1976,7 +1984,7 @@ scenario_56() {
 # runner
 # ---------------------------------------------------------------------------
 
-ALL_SCENARIOS="0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56"
+ALL_SCENARIOS="0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57"
 declare -a NAMES
 NAMES[0]="bash -n / shellcheck advisory"
 NAMES[1]="init creates vault + manifest"
@@ -2033,8 +2041,43 @@ NAMES[51]="lock of a crashed run is taken over"
 NAMES[52]="scheduled runs retry the network"
 NAMES[53]="passphrase typo; pass change; pass test (gpg)"
 NAMES[54]="pass change takes another machine's secrets along"
+scenario_57() {
+  local sbox; sbox="$(new_sandbox)"
+  local esc=$'\033' out
+  echo a > "$sbox/home/.a"
+  make_vault "$sbox" '[plain]\n.a\n.gone\n'
+
+  # captured or logged, as in a scheduled run: the same words, no color codes
+  must_backup "$sbox" ""
+  assert_contains "==> " "$OUT"
+  assert_contains "!! manifest entry matched nothing on disk: .gone" "$OUT"
+  assert_not_contains "$esc" "$OUT" "backup output that is not a terminal"
+  out="$(dv_as "$sbox" 2 status 2>&1)" && fail_scenario "status without a vault should fail"
+  assert_contains "ERROR: no vault" "$out"
+  assert_not_contains "$esc" "$out" "error output that is not a terminal"
+
+  # the rest needs a terminal, which not every machine can hand out
+  case "$(on_terminal /bin/sh -c '[ -t 1 ] && [ -t 2 ] && echo is-a-terminal' </dev/null 2>&1)" in
+    *is-a-terminal*) ;;
+    *) return 0 ;;
+  esac
+
+  out="$(NO_COLOR='' TERM=xterm DV_ON_TERMINAL=1 dv "$sbox" backup 2>&1)" || fail_scenario "backup on a terminal failed: $out"
+  assert_contains "${esc}[1;34m==>${esc}[0m " "$out" "info on a terminal"
+  assert_contains "${esc}[1;33m!!${esc}[0m manifest entry" "$out" "warning on a terminal"
+  out="$(NO_COLOR='' TERM=xterm DV_ON_TERMINAL=1 dv_as "$sbox" 2 status 2>&1)"
+  assert_contains "${esc}[1;31mERROR:${esc}[0m no vault" "$out" "error on a terminal"
+
+  out="$(NO_COLOR=1 TERM=xterm DV_ON_TERMINAL=1 dv "$sbox" backup 2>&1)" || fail_scenario "backup with NO_COLOR failed: $out"
+  assert_contains "!! manifest entry" "$out"
+  assert_not_contains "$esc" "$out" "NO_COLOR is set"
+  out="$(NO_COLOR='' TERM=dumb DV_ON_TERMINAL=1 dv "$sbox" backup 2>&1)" || fail_scenario "backup with TERM=dumb failed: $out"
+  assert_contains "!! manifest entry" "$out"
+  assert_not_contains "$esc" "$out" "TERM is dumb"
+}
 NAMES[55]="vault README: added when missing, never replaced"
 NAMES[56]="vault README: other machines and the git host"
+NAMES[57]="colors only on a terminal"
 
 if [ -n "$WORKER_ROOT" ]; then
   run_scenario "$1"
