@@ -1354,6 +1354,7 @@ cmd_init() {
   git init -q
   ensure_git_attributes "$VAULT_DIR"
   ensure_gitignore
+  ensure_vault_readme
   git add -A
   git commit -q -m "dotvault: initialize vault"
   if [ -n "$remote" ]; then
@@ -1406,6 +1407,132 @@ EOF
   # don't clobber a cloned vault's existing .gitignore (init --from /
   # restore --from) - only append the one line dotvault actually needs.
   grep -qxF '.state/' "$file" 2>/dev/null || printf '%s\n' '.state/' >> "$file"
+}
+
+# the guide that greets whoever opens the vault repo, most likely on a new
+# machine without dotvault. The same text for every vault: a remote URL could
+# carry a token, and machines sharing a vault must not disagree about it.
+vault_readme() {
+  cat <<'EOF'
+# My dotvault
+
+A backup of my dotfiles, shell settings and SSH keys, made with
+[dot-vault](https://github.com/israkir/dot-vault).
+
+**Keep this repo private.** Only the secret archive is encrypted. Everything
+in `vault/plain/` can be read by anyone who can open this repo.
+
+| Path | What it is |
+|---|---|
+| `manifest` | the list of what gets backed up |
+| `config` | dotvault settings |
+| `vault/plain/` | readable copies of ordinary dotfiles |
+| `vault/secrets.tar.gz.enc` | SSH keys and other secrets, encrypted |
+| `vault/secrets.meta` | how the archive was encrypted |
+
+## Restore on a new machine
+
+You need the vault passphrase and access to this repo.
+
+1. **Install dotvault.** It is one bash script, so you can read it first.
+
+   ```sh
+   mkdir -p ~/.local/bin
+   curl -fL -o ~/.local/bin/dotvault https://raw.githubusercontent.com/israkir/dot-vault/main/dotvault
+   chmod +x ~/.local/bin/dotvault
+   export PATH="$HOME/.local/bin:$PATH"
+   ```
+
+   If `vault/secrets.meta` says `backend=gpg`, install `gpg` too.
+
+2. **Get the vault and look at the plan.** Your SSH keys are still inside the
+   vault, so use the HTTPS address of this repo. When git asks for a password,
+   paste a read-only [access token](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens).
+
+   ```sh
+   dotvault restore --from https://github.com/OWNER/REPO.git --dry-run
+   ```
+
+3. **Restore.** It lists the changes and asks before writing. Files it
+   replaces are saved in `~/.dotvault/.state/restore-backup-<time>/`.
+
+   ```sh
+   dotvault restore
+   ```
+
+4. **Switch to SSH** now that your keys are back, and revoke the token.
+
+   ```sh
+   git -C ~/.dotvault remote set-url origin git@github.com:OWNER/REPO.git
+   ```
+
+## Before restoring onto a server or another system
+
+- **Your SSH config is replaced.** `UseKeychain` only exists on macOS and stops
+  `ssh` from working on Linux, unless `IgnoreUnknown UseKeychain` comes before it.
+- **All your private keys are copied there.** A server is better off with a key
+  of its own. `dotvault restore --only plain` leaves the secrets out.
+- **Shell files may contain paths** that only exist on the old machine.
+
+## Everyday commands
+
+| Command | What it does |
+|---|---|
+| `dotvault status` | show what changed since the last backup |
+| `dotvault backup` | save and push the changes |
+| `dotvault verify` | check that the secrets can be decrypted |
+| `dotvault schedule install` | back up every day |
+| `dotvault pass change` | choose a new passphrase |
+
+## Good to know
+
+- **Nobody can recover the passphrase.** Keep it in a password manager, not
+  only on the machine you are backing up.
+- **Try a restore before you need one**, or at least run `dotvault verify`.
+- **New dotfile?** Add it to `manifest`. API keys and tokens go under
+  `[secret]`, not `[plain]`.
+- **Leaked key?** Replace the key itself. A new passphrase does not protect old
+  copies in the git history.
+- **Want an older version of a file?** `git log -p -- vault/plain/.zshrc` shows
+  how it changed.
+
+## Without dotvault
+
+The archive opens with standard tools. Run this in a clone of this repo, with
+the `iter` number from `vault/secrets.meta`:
+
+```sh
+mkdir -m 700 ~/recovered
+openssl enc -d -aes-256-cbc -pbkdf2 -iter 600000 -md sha256 -in vault/secrets.tar.gz.enc | tar -xzf - -C ~/recovered
+```
+
+If it says `backend=gpg`:
+
+```sh
+mkdir -m 700 ~/recovered
+gpg --decrypt vault/secrets.tar.gz.enc | tar -xzf - -C ~/recovered
+```
+
+## Read more
+
+- [dot-vault manual](https://github.com/israkir/dot-vault#readme): all commands, the manifest, several machines
+- [Threat model](https://github.com/israkir/dot-vault#threat-model): what the encryption does and does not protect
+- [ssh_config manual](https://man.openbsd.org/ssh_config): every SSH setting explained
+
+---
+
+This file is yours to edit: dotvault only writes it when there is no README.
+To go without one, leave it empty instead of deleting it.
+EOF
+}
+
+ensure_vault_readme() {
+  local f
+  for f in "$VAULT_DIR"/[Rr][Ee][Aa][Dd][Mm][Ee] "$VAULT_DIR"/[Rr][Ee][Aa][Dd][Mm][Ee].*; do
+    if [ -e "$f" ] || [ -L "$f" ]; then return 0; fi
+  done
+  vault_readme > "$VAULT_DIR/README.md"
+  info "added a README.md to the vault that explains how to restore it"
 }
 
 # git settings that belong to this clone rather than to the vault's content.
@@ -1619,6 +1746,8 @@ sync_with_remote() {
   [ "$behind" -gt 0 ] || return 0
 
   git add -f -- manifest config .gitignore
+  # fails if there is no README.md and never was one
+  git add -A -f -- README.md 2>/dev/null || true
   git diff --cached --quiet || git commit -q -m "dotvault: update manifest/config"
   if git rebase "$upstream" >/dev/null 2>&1; then
     return 0
@@ -1654,6 +1783,8 @@ merge_diverged() {
   fi
   [ -z "$clash" ] || warn "edited both here and on another machine, keeping this machine's version:$clash"
 
+  merge_vault_readme "$common" "$upstream" "$tmp"
+
   BASE_TREE="$(git rev-parse -q --verify "$common:vault/plain" 2>/dev/null || empty_tree)"
   local common_blob
   common_blob="$(git rev-parse -q --verify "$common:vault/secrets.tar.gz.enc" 2>/dev/null || true)"
@@ -1663,7 +1794,28 @@ merge_diverged() {
   fi
   git reset -q --soft "$upstream"
   for f in manifest config .gitignore; do cp "$tmp/$f" "$f"; done
+  [ ! -f "$tmp/README.md" ] || cp "$tmp/README.md" README.md
   reset_vault_tier
+}
+
+# the README is worth keeping, but not worth stopping a backup for: text
+# somebody wrote wins over ours, and in a real clash both are in the history.
+merge_vault_readme() {
+  local common="$1" upstream="$2" tmp="$3"
+  git show "$upstream:README.md" > "$tmp/theirs" 2>/dev/null || return 0
+  if [ ! -f README.md ] || [ "$(cat README.md)" = "$(vault_readme)" ]; then
+    cp "$tmp/theirs" "$tmp/README.md"
+    return 0
+  fi
+  : > "$tmp/base"
+  if [ -n "$common" ]; then
+    git show "$common:README.md" > "$tmp/base" 2>/dev/null || : > "$tmp/base"
+  fi
+  cp README.md "$tmp/README.md"
+  if ! git merge-file -q "$tmp/README.md" "$tmp/base" "$tmp/theirs"; then
+    cp README.md "$tmp/README.md"
+    warn "README.md was edited both here and on another machine, keeping this machine's version (the other one is in the git history)"
+  fi
 }
 
 HOME_TREE=""
@@ -1916,6 +2068,7 @@ cmd_backup() {
   info "processing secret tier..."
   backup_secrets "$force" "$secrets"
 
+  ensure_vault_readme
   git add -A
   git add -A -f -- vault manifest config .gitignore
   if git diff --cached --quiet; then

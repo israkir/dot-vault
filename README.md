@@ -99,6 +99,7 @@ Your vault repo (**not** this one) looks like:
 
 ```
 ~/.dotvault/
+  README.md               # how to restore this vault, for whoever opens the repo
   config                  # settings: backend, iterations, schedule, etc.
   manifest                # what to back up
   vault/
@@ -108,6 +109,8 @@ Your vault repo (**not** this one) looks like:
     plain.private          # which plain files are readable only by you (git does not record that)
   .state/                  # gitignored: lock file, tmp files, logs, restore backups
 ```
+
+`init` writes the `README.md`, and `backup` adds it to a vault that has none. It covers restoring on a new machine, what to check before restoring onto a server, and how to open the secret archive without `dotvault`. It is yours to edit: an existing README is never replaced. To go without one, leave it empty instead of deleting it.
 
 Two tiers, on purpose: your shell config and editor settings are useful to diff and read in plain git history; your SSH keys and anything else sensitive go into a single encrypted blob instead.
 

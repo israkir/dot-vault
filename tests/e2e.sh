@@ -1887,10 +1887,96 @@ EOF
 }
 
 # ---------------------------------------------------------------------------
+# 55: the vault repo explains itself, and dotvault never replaces a README
+#     somebody wrote
+# ---------------------------------------------------------------------------
+scenario_55() {
+  local sbox; sbox="$(new_sandbox)"
+  local bare; bare="$(sandbox_bare "$sbox")"
+  local vault="$sbox/vault" f cmd head
+  for f in a b; do echo "$f" > "$sbox/home/.$f"; done
+  make_vault "$sbox" '[plain]\n.a\n.b\n[secret]\n.key\n' "$bare"
+  echo hush > "$sbox/home/.key"
+  force_openssl_backend "$vault"
+  git -C "$vault" cat-file -e HEAD:README.md 2>/dev/null || fail_scenario "init should commit a README.md"
+  must_backup "$sbox" ""
+  assert_contains "restore --from" "$(git -C "$bare" show main:README.md)"
+  assert_not_contains "$bare" "$(cat "$vault/README.md")"
+
+  # the recovery command it gives has to work without dotvault
+  cmd="$(grep '^openssl enc -d ' "$vault/README.md" | sed 's/ | tar .*//; s/-iter [0-9]*/-iter 10000/')"
+  [ -n "$cmd" ] || fail_scenario "no recovery command in the README"
+  assert_eq "hush" "$(cd "$vault" && eval "$cmd -pass pass:correct-horse-battery-staple" | tar -xzOf - .key)" "recovery command"
+
+  # missing: written again. Edited, emptied or under another name: left alone.
+  rm "$vault/README.md"
+  must_backup "$sbox" ""
+  assert_contains "restore --from" "$(git -C "$bare" show main:README.md)"
+  head="$(git -C "$vault" rev-parse HEAD)"
+  must_backup "$sbox" ""
+  assert_eq "$head" "$(git -C "$vault" rev-parse HEAD)" "nothing changed, so no commit"
+  : > "$vault/README.md"
+  must_backup "$sbox" ""
+  assert_eq "" "$(git -C "$bare" show main:README.md)" "an emptied README stays empty"
+  git -C "$vault" mv README.md readme.txt
+  must_backup "$sbox" ""
+  assert_eq "readme.txt" "$(git -C "$bare" ls-tree --name-only main | grep -i readme)"
+  git -C "$vault" mv readme.txt README.md
+  echo mine > "$vault/README.md"
+  must_backup "$sbox" ""
+  assert_eq "mine" "$(git -C "$bare" show main:README.md)"
+}
+
+# ---------------------------------------------------------------------------
+# 56: a README from another machine or from the git host is kept
+# ---------------------------------------------------------------------------
+scenario_56() {
+  local sbox; sbox="$(new_sandbox)"
+  local bare; bare="$(sandbox_bare "$sbox")"
+  local vault="$sbox/vault" f
+  for f in a b; do echo "$f" > "$sbox/home/.$f"; done
+  make_vault "$sbox" '[plain]\n.a\n.b\n' "$bare"
+  echo mine > "$vault/README.md"
+  must_backup "$sbox" ""
+
+  # a second machine whose commits cannot be replayed keeps that README
+  dv_as "$sbox" 2 restore --from "$bare" --force >/dev/null || fail_scenario "restore failed"
+  echo b2 > "$sbox/home2/.b"; must_backup "$sbox" 2 --no-push
+  echo b3 > "$sbox/home2/.b"; must_backup "$sbox" 2 --no-push
+  rm "$sbox/vault2/README.md"
+  echo a2 > "$sbox/home/.a"; echo "mine, edited" > "$vault/README.md"
+  must_backup "$sbox" ""
+  must_backup "$sbox" 2
+  assert_eq "mine, edited" "$(git -C "$bare" show main:README.md)" "deleted here, edited there"
+
+  # both edited the same line: not worth stopping a backup for
+  must_backup "$sbox" ""
+  echo "from one" > "$vault/README.md"; must_backup "$sbox" ""
+  echo "from two" > "$sbox/vault2/README.md"; must_backup "$sbox" 2
+  assert_contains "README.md" "$OUT"
+  assert_eq "from two" "$(git -C "$bare" show main:README.md)"
+  assert_eq "from one" "$(git -C "$bare" show main~1:README.md)" "the other version stays in the history"
+
+  # a repo that was created with a README on the host
+  sbox="$(new_sandbox)"
+  bare="$(sandbox_bare "$sbox")"
+  git init -q "$sbox/web"
+  echo "# from the host" > "$sbox/web/README.md"
+  git -C "$sbox/web" add README.md
+  GIT_CONFIG_GLOBAL="$sbox/gitconfig" git -C "$sbox/web" commit -q -m "Initial commit"
+  git -C "$sbox/web" push -q "$bare" HEAD:main
+  echo a > "$sbox/home/.a"
+  make_vault "$sbox" '[plain]\n.a\n' "$bare"
+  must_backup "$sbox" ""
+  assert_eq "# from the host" "$(git -C "$bare" show main:README.md)"
+  assert_eq "a" "$(git -C "$bare" show main:vault/plain/.a)"
+}
+
+# ---------------------------------------------------------------------------
 # runner
 # ---------------------------------------------------------------------------
 
-ALL_SCENARIOS="0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54"
+ALL_SCENARIOS="0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56"
 declare -a NAMES
 NAMES[0]="bash -n / shellcheck advisory"
 NAMES[1]="init creates vault + manifest"
@@ -1947,6 +2033,8 @@ NAMES[51]="lock of a crashed run is taken over"
 NAMES[52]="scheduled runs retry the network"
 NAMES[53]="passphrase typo; pass change; pass test (gpg)"
 NAMES[54]="pass change takes another machine's secrets along"
+NAMES[55]="vault README: added when missing, never replaced"
+NAMES[56]="vault README: other machines and the git host"
 
 if [ -n "$WORKER_ROOT" ]; then
   run_scenario "$1"

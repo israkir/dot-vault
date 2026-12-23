@@ -64,6 +64,9 @@ All notable changes to this project are documented here.
 
 ### Added
 
+- The vault repo gets a `README.md` that explains how to restore it, with or
+  without `dotvault`. `init` writes it, and `backup` adds it to vaults that
+  have no README. An existing one is never replaced.
 - `backup --force`, `backup --notify` (used by scheduled runs),
   `status --exit-code`, `pass change`.
 - `backup` stops before deleting more than half of the plain files (and at
