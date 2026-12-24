@@ -35,6 +35,29 @@ err() {
 }
 die()  { err "$*"; exit 1; }
 
+# the report of a backup: numbered steps with indented notes below them.
+# Green is good or new, yellow is changed or worth a look, red is deleted.
+BOLD="" DIM="" RED="" GREEN="" YELLOW="" RESET=""
+set_styles() {
+  color_on 1 || return 0
+  BOLD=$'\033[1m' DIM=$'\033[2m' RED=$'\033[31m' GREEN=$'\033[32m' YELLOW=$'\033[33m' RESET=$'\033[0m'
+}
+STEP=0
+step() {
+  STEP=$((STEP+1))
+  info "${BOLD}[$STEP/5] $1${RESET} ${DIM}- $2${RESET}"
+}
+note() { [ "$QUIET" = "yes" ] || printf '    %s\n' "$*"; }
+good() { note "${GREEN}✓${RESET} $*"; }
+
+human_size() {
+  local bytes="$1"
+  if [ "$bytes" -lt 1024 ]; then printf '%s B\n' "$bytes"
+  elif [ "$bytes" -lt 1048576 ]; then printf '%s KB\n' $(((bytes + 512) / 1024))
+  else printf '%s.%s MB\n' $((bytes / 1048576)) $((bytes % 1048576 * 10 / 1048576))
+  fi
+}
+
 die_vault_exists() {
   local context="${1:-init}"
   err "vault directory already exists and is non-empty: $VAULT_DIR"
@@ -1741,17 +1764,19 @@ limit_ssh_waiting() {
   export GIT_SSH_COMMAND="ssh -o ConnectTimeout=20 -o ServerAliveInterval=15 -o ServerAliveCountMax=4"
 }
 
+FETCHED="no"
+
 # bring in what other machines pushed. The user's uncommitted manifest and
 # config edits get a commit of their own first: git then either merges them
 # or stops cleanly, instead of leaving conflict markers in the files.
 sync_with_remote() {
   local force="$1" upstream="origin/$CFG_BRANCH" behind
   git remote get-url origin >/dev/null 2>&1 || return 0
-  info "fetching remote..."
   if ! with_retries fetch_origin; then
     warn "offline or fetch failed - continuing locally"
     return 0
   fi
+  FETCHED="yes"
   git rev-parse --verify -q "$upstream" >/dev/null || return 0
   behind="$(git rev-list --count "HEAD..$upstream")"
   [ "$behind" -gt 0 ] || return 0
@@ -1884,9 +1909,9 @@ rebuild_plain_tier() {
   fi
   if [ -s "$keep" ]; then
     keep_vault_versions "$keep"
-    info "the vault has newer or additional files from another machine, leaving them as they are:"
-    [ "$QUIET" = "yes" ] || sed 's/^/    /' "$keep"
-    info "  ('$SELF restore' brings them to this machine)"
+    note "${YELLOW}the vault has newer or additional files from another machine, leaving them as they are:${RESET}"
+    [ "$QUIET" = "yes" ] || sed 's/^/      /' "$keep"
+    note "${DIM}('$SELF restore' brings them to this machine)${RESET}"
   fi
 
   # git only remembers the executable bit, so note which files others may not
@@ -1929,6 +1954,62 @@ guard_mass_deletion() {
   fi
 }
 
+# what this backup is about to commit to the plain tier. Leaves the one-line
+# version in PLAIN_SUMMARY.
+PLAIN_SUMMARY=""
+report_plain_changes() {
+  [ "$QUIET" = "yes" ] && return 0
+  local tree count bytes report
+  tree="$(git write-tree --prefix=vault/plain/ 2>/dev/null || empty_tree)"
+  read -r count bytes <<< "$(git ls-tree -r -l "$tree" | awk '{ n++; b += $4 } END { print n + 0, b + 0 }')"
+  # biggest change first, so that the cut-off tail is the least interesting
+  report="$(git -c core.quotePath=false diff-tree -r --no-renames --raw --numstat "$(head_plain_tree)" "$tree" \
+    | LC_ALL=C awk -F '\t' '
+        /^:/ { split($1, field, " "); kind[$2] = field[5]; next }
+        NF >= 3 { print $1 + $2 "\t" kind[$3] "\t" $1 "\t" $2 "\t" $3 }' \
+    | LC_ALL=C sort -t "$(printf '\t')" -k1,1nr -k5 \
+    | LC_ALL=C awk -F '\t' -v files="$count" -v cap=15 -v bar=24 \
+        -v red="$RED" -v green="$GREEN" -v yellow="$YELLOW" -v dim="$DIM" -v reset="$RESET" '
+        function run(char, n,   s) { while (n-- > 0) s = s char; return s }
+        function scaled(n) { return n == 0 ? 0 : (most <= bar ? n : int((n * bar + most - 1) / most)) }
+        function paint(color, s) { return s == "" || color == "" ? s : color s reset }
+        function tally(n, word, color) { if (n > 0) totals = totals (totals == "" ? "" : ", ") paint(color, n " " word) }
+        { status[NR] = $2; added[NR] = $3; removed[NR] = $4; path[NR] = $5; seen[$2]++ }
+        NR == 1 { most = $1 }
+        NR <= cap && length($5) > width { width = length($5) }
+        END {
+          fresh = seen["A"] + 0; gone = seen["D"] + 0; changed = NR - fresh - gone
+          if (NR == 0) print "no changes"
+          else {
+            tally(fresh, "new", green); tally(changed, "changed", yellow); tally(gone, "deleted", red)
+            tally(files - fresh - changed, "unchanged", "")
+            print totals
+          }
+          if (width > 50) width = 50
+          for (i = 1; i <= NR && i <= cap; i++) {
+            if (status[i] == "A") { word = "new"; color = green }
+            else if (status[i] == "D") { word = "deleted"; color = red }
+            else { word = "changed"; color = yellow }
+            if (added[i] == "-") { numbers = "binary"; graph = "" }
+            else if (added[i] + removed[i] == 0) { numbers = (status[i] == "M" ? "permissions" : "empty"); graph = "" }
+            else {
+              numbers = (added[i] > 0 ? "+" added[i] : "")
+              if (removed[i] > 0) numbers = numbers (numbers == "" ? "" : " ") "-" removed[i]
+              graph = paint(green, run("+", scaled(added[i]))) paint(red, run("-", scaled(removed[i])))
+            }
+            line = sprintf("  %s%-7s%s  %-" width "s  %-11s  %s", color, word, reset, path[i], numbers, graph)
+            sub(/ +$/, "", line)
+            print line
+          }
+          if (NR > cap) print "  " dim "... and " (NR - cap) " more, with smaller changes" reset
+        }')"
+  PLAIN_SUMMARY="$count files, $(human_size "$bytes"): ${report%%$'\n'*}"
+  note "$PLAIN_SUMMARY"
+  case "$report" in
+    *$'\n'*) printf '%s\n' "${report#*$'\n'}" | sed 's/^/    /' ;;
+  esac
+}
+
 NEW_DIGEST=""
 
 # where the secret tier stands. Sets NEW_DIGEST and SECRETS_STATUS to one of:
@@ -1964,6 +2045,28 @@ compare_secrets() {
 
 SECRETS_WRITTEN="no"
 
+# the encrypted archive can only say that something in it changed. File dates
+# say more: names of the secret files modified since we last encrypted them.
+note_modified_secrets() {
+  local list="$1" state="$VAULT_DIR/.state/secrets.state" rel names="" count=0
+  [ -f "$state" ] || return 0
+  while IFS= read -r rel; do
+    [ "$HOME/$rel" -nt "$state" ] || continue
+    count=$((count+1))
+    [ "$count" -gt 5 ] || names="$names${names:+, }${rel//[[:cntrl:]]/?}"
+  done < "$list"
+  [ "$count" -gt 0 ] || return 0
+  [ "$count" -le 5 ] || names="$names and $((count - 5)) more"
+  note "modified since the last encryption: ${YELLOW}$names${RESET}"
+}
+
+# "14 files in one archive, 111 KB", as stored in the vault right now
+describe_archive() {
+  local enc="$VAULT_DIR/vault/secrets.tar.gz.enc"
+  [ -f "$enc" ] || { echo "nothing stored"; return 0; }
+  printf '%s files in one archive, %s\n' "$(get_meta "$VAULT_DIR/vault/secrets.meta" files)" "$(human_size "$(wc -c < "$enc" | tr -d ' ')")"
+}
+
 backup_secrets() {
   local force="$1" list="$2" meta="$VAULT_DIR/vault/secrets.meta"
   compare_secrets "$list"
@@ -1972,19 +2075,22 @@ backup_secrets() {
     SECRETS_STATUS="changed"
   fi
   if [ "$SECRETS_STATUS" = "unchanged" ] && [ "$(get_meta "$meta" backend)" = "openssl" ] && [ "$(get_meta "$meta" format)" = "1" ]; then
-    info "upgrading the secret tier to the stronger integrity tag"
+    note "upgrading the secret tier to the stronger integrity tag"
     warn "copies in git history keep the old, weaker tag. If your passphrase is short or guessable, run '$SELF pass change' and replace the keys themselves."
     SECRETS_STATUS="changed"
   fi
   case "$SECRETS_STATUS" in
-    none) info "no secret-tier files configured" ;;
+    none) note "no secret-tier files configured" ;;
     removed)
-      info "the manifest lists no secrets anymore - removing the encrypted archive (git history still has it)"
+      note "the manifest lists no secrets anymore - removing the encrypted archive (git history still has it)"
       rm -f "$VAULT_DIR/vault/secrets.tar.gz.enc" "$meta"
       ;;
     missing) warn "none of the [secret] files exist on this machine - keeping the ones in the vault" ;;
-    unchanged) info "secret tier unchanged, skipping re-encryption" ;;
-    vault-newer) info "the vault has newer secrets from another machine, leaving them as they are ('$SELF restore --only secrets' brings them here)" ;;
+    unchanged)
+      good "secret tier unchanged, skipping re-encryption"
+      note "${DIM}last encrypted $(get_meta "$meta" created) on $(get_meta "$meta" host)${RESET}"
+      ;;
+    vault-newer) note "${YELLOW}the vault has newer secrets from another machine, leaving them as they are ('$SELF restore --only secrets' brings them here)${RESET}" ;;
     conflict)
       err "secrets changed on this machine, and the vault has others this machine never restored"
       echo "  Nothing was committed. Either:" >&2
@@ -1994,44 +2100,128 @@ backup_secrets() {
       exit 1
       ;;
     changed)
-      info "secret tier changed, re-encrypting"
-      local tar_tmp="$VAULT_DIR/.state/tmp/secrets.tar.$$"
+      local tar_tmp="$VAULT_DIR/.state/tmp/secrets.tar.$$" before=""
+      if [ -f "$meta" ]; then
+        before=" (before: $(describe_archive))"
+        note "secret tier changed, re-encrypting"
+        note_modified_secrets "$list"
+      else
+        note "encrypting the secret tier for the first time"
+      fi
       register_cleanup "$tar_tmp"
       obtain_encryption_passphrase
       tar_create_from_list "$tar_tmp" "$list"
       encrypt_secrets "$tar_tmp" "$(detect_backend)"
       rm -f "$tar_tmp"
       SECRETS_WRITTEN="yes"
+      good "$(describe_archive), locked with $(get_meta "$meta" cipher)${DIM}$before${RESET}"
       ;;
   esac
 }
 
 # push whatever the remote does not have yet - not just what this run
 # committed, or a backup made offline would never leave the machine.
+STORED_REMOTELY="no"
 push_if_needed() {
-  local no_push="$1" upstream="origin/$CFG_BRANCH" ahead
+  local no_push="$1" upstream="origin/$CFG_BRANCH" ahead output="$VAULT_DIR/.state/tmp/push.$$"
   git remote get-url origin >/dev/null 2>&1 || return 0
   if git rev-parse --verify -q "$upstream" >/dev/null; then
     ahead="$(git rev-list --count "$upstream..HEAD")"
   else
     ahead="$(git rev-list --count HEAD)"
   fi
-  [ "$ahead" -gt 0 ] || return 0
-  if [ "$no_push" = "yes" ] || [ "$CFG_AUTO_PUSH" != "yes" ]; then
-    info "$ahead commit(s) not pushed yet"
+  if [ "$ahead" -eq 0 ]; then
+    STORED_REMOTELY="yes"
+    good "nothing to push, $upstream has every commit"
+    return 0
+  fi
+  if [ "$no_push" = "yes" ]; then
+    note "${YELLOW}$ahead commit(s) not pushed yet${RESET} (--no-push)"
+    return 0
+  elif [ "$CFG_AUTO_PUSH" != "yes" ]; then
+    note "${YELLOW}$ahead commit(s) not pushed yet${RESET} (AUTO_PUSH is off in the config)"
     return 0
   fi
   refuse_public_remote
-  info "pushing..."
-  if ! with_retries git push origin "HEAD:$CFG_BRANCH"; then
+  note "pushing $ahead commit(s) to $upstream..."
+  register_cleanup "$output"
+  if with_retries git push origin "HEAD:$CFG_BRANCH" > "$output" 2>&1; then
+    STORED_REMOTELY="yes"
+    good "pushed"
+    # what the host itself has to say, such as "this repository moved"
+    [ "$QUIET" = "yes" ] || sed -n 's/^remote: *\([^ ].*\)$/    remote: \1/p' "$output"
+  else
+    cat "$output" >&2
     err "push failed"
     hint_push_remote_fix "$(git remote get-url origin)"
     exit 1
   fi
 }
 
+report_backup_start() {
+  [ "$QUIET" = "yes" ] && return 0
+  local remote last count
+  remote="$(git remote get-url origin 2>/dev/null || true)"
+  if [ -n "$remote" ]; then remote="$(redact_url "$remote") ($CFG_BRANCH)"; else remote="$VAULT_DIR"; fi
+  info "${BOLD}backing up $(hostname -s 2>/dev/null || hostname)${RESET} to $remote"
+  last="$(git log -1 --fixed-strings --grep='backup(' --format='%ar (%h)' 2>/dev/null || true)"
+  if [ -n "$last" ]; then
+    count="$(git rev-list --count --fixed-strings --grep='backup(' HEAD)"
+    note "${DIM}last backup: $last, $count in the history${RESET}"
+  else
+    note "${DIM}first backup of this vault${RESET}"
+  fi
+}
+
+report_sync() {
+  [ "$QUIET" = "yes" ] && return 0
+  local head_before="$1" upstream="origin/$CFG_BRANCH" count
+  if ! git remote get-url origin >/dev/null 2>&1; then
+    note "${YELLOW}no remote configured${RESET}, so nothing to fetch"
+    return 0
+  fi
+  [ "$FETCHED" = "yes" ] || return 0
+  if ! git rev-parse --verify -q "$upstream" >/dev/null; then
+    good "the remote is empty, this will be its first push"
+    return 0
+  fi
+  count="$(git rev-list --count "$head_before..$upstream")"
+  if [ "$count" -eq 0 ]; then
+    good "nothing new on the remote"
+    return 0
+  fi
+  good "$count new commit(s) from the remote:"
+  git log -5 --format='      %h  %ar  %s' "$head_before..$upstream" | LC_ALL=C tr -d '\000-\010\013-\037\177'
+  [ "$count" -le 5 ] || note "  ${DIM}... and $((count - 5)) more${RESET}"
+}
+
+report_backup_end() {
+  [ "$QUIET" = "yes" ] && return 0
+  local committed="$1" sha secrets
+  sha="$(git rev-parse --short HEAD)"
+  case "$SECRETS_STATUS" in
+    none) secrets="none configured" ;;
+    changed) secrets="$(describe_archive), ${YELLOW}re-encrypted${RESET}" ;;
+    unchanged) secrets="$(describe_archive), unchanged" ;;
+    vault-newer) secrets="$(describe_archive), ${YELLOW}newer than on this machine${RESET}" ;;
+    missing) secrets="$(describe_archive), ${YELLOW}not on this machine${RESET}" ;;
+    removed) secrets="${YELLOW}removed from the vault${RESET}" ;;
+  esac
+  info "${BOLD}${GREEN}backup complete${RESET} in ${SECONDS}s"
+  note "readable  $PLAIN_SUMMARY"
+  note "secret    $secrets"
+  if [ "$STORED_REMOTELY" = "yes" ]; then
+    note "stored    ${GREEN}on this machine and on origin/$CFG_BRANCH${RESET} ($sha)"
+  else
+    note "stored    ${YELLOW}on this machine only${RESET} ($sha) - losing this disk would lose this backup"
+  fi
+  if [ "$committed" = "yes" ]; then
+    note "details   ${DIM}git -C \"$VAULT_DIR\" show --stat $sha${RESET}"
+  fi
+}
+
 cmd_backup() {
-  local no_push="no" force="no"
+  local no_push="no" force="no" committed="no" head_before edited
   local args=("$@")
   local i=0 n=${#args[@]}
   while [ $i -lt "$n" ]; do
@@ -2055,10 +2245,15 @@ cmd_backup() {
   ensure_git_attributes "$VAULT_DIR"
   trust_passphrase_cmd
   load_base
+  set_styles
+  report_backup_start
 
   # leftovers of an interrupted run would get in the way of the rebase
   reset_vault_tier
+  step "Sync" "get what other machines pushed"
+  head_before="$(git rev-parse HEAD)"
   sync_with_remote "$force"
+  report_sync "$head_before"
   # both files may just have changed under us
   load_config
   trust_passphrase_cmd
@@ -2069,27 +2264,36 @@ cmd_backup() {
   secret_list > "$secrets"
   require_readable "$secrets"
 
-  info "rebuilding plain tier..."
+  step "Readable files" "stored as they are, so git can show every change"
   rebuild_plain_tier "$force" "$secrets"
   guard_mass_deletion "$force"
+  report_plain_changes
 
-  info "scanning for leaked secrets..."
+  step "Leak scan" "no key or password may end up in the readable files"
   leak_scan "$VAULT_DIR/vault/plain"
+  good "no known key, token or password format found in the text files"
+  if [ ${#SCAN_IGNORE_ENTRIES[@]} -gt 0 ]; then
+    note "${YELLOW}not checked, listed under [scan-ignore]:${RESET} ${SCAN_IGNORE_ENTRIES[*]}"
+  fi
 
-  info "processing secret tier..."
+  step "Secret files" "encrypted into one archive before they leave this machine"
   backup_secrets "$force" "$secrets"
 
+  step "Commit and push" "a new version in the history, then a copy on the remote"
   ensure_vault_readme
   git add -A
   git add -A -f -- vault manifest config .gitignore
   if git diff --cached --quiet; then
-    info "no changes to commit"
+    good "no changes to commit"
   else
+    committed="yes"
+    edited="$(git diff --cached --name-only -- manifest config .gitignore README.md | tr '\n' ' ')"
     local host ts
     host="$(hostname -s 2>/dev/null || hostname)"
     ts="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     git commit -q -m "backup($host): $ts"
-    info "committed backup($host): $ts"
+    good "committed backup($host): $ts"
+    [ -z "$edited" ] || note "also in this commit: $edited"
   fi
   VAULT_TIER_DIRTY="no"
   git update-ref "$HOME_REF" "$HOME_TREE"
@@ -2098,7 +2302,7 @@ cmd_backup() {
   fi
 
   push_if_needed "$no_push"
-  info "backup complete."
+  report_backup_end "$committed"
   return 0
 }
 
@@ -2582,6 +2786,7 @@ pass_change() {
   reset_vault_tier
   # re-encrypt the newest secrets, or this change and another machine's
   # would clash on the next backup.
+  if git remote get-url origin >/dev/null 2>&1; then info "fetching remote..."; fi
   sync_with_remote no
   load_config
   trust_passphrase_cmd

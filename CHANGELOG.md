@@ -84,6 +84,12 @@ All notable changes to this project are documented here.
 
 ### Changed
 
+- `backup` reports what it does in five steps: commits that came from other
+  machines, a line per changed file with added and removed lines, `[scan-ignore]`
+  entries, which secret files were modified since the last encryption, and
+  whether the result is on the remote or on this machine only. Git's own push
+  output is shown only when the push fails. `--quiet` still prints warnings
+  and errors only.
 - `backup`, `restore` and `status` no longer start several programs per
   file. With 300 files they are about 3 to 25 times faster.
 - `tests/e2e.sh` runs scenarios in parallel (`JOBS=1` for one at a time).

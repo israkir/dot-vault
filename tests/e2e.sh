@@ -1984,7 +1984,7 @@ scenario_56() {
 # runner
 # ---------------------------------------------------------------------------
 
-ALL_SCENARIOS="0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57"
+ALL_SCENARIOS="0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58"
 declare -a NAMES
 NAMES[0]="bash -n / shellcheck advisory"
 NAMES[1]="init creates vault + manifest"
@@ -2075,9 +2075,85 @@ scenario_57() {
   assert_contains "!! manifest entry" "$out"
   assert_not_contains "$esc" "$out" "TERM is dumb"
 }
+# ---------------------------------------------------------------------------
+# 58: backup says what changed, in which files, and where the result is
+# ---------------------------------------------------------------------------
+scenario_58() {
+  local sbox; sbox="$(new_sandbox)"
+  local bare; bare="$(sandbox_bare "$sbox")"
+  local esc=$'\033' i out
+  mkdir "$sbox/home/.keys"
+  echo one > "$sbox/home/.keys/one"; echo two > "$sbox/home/.keys/two"
+  printf '1\n2\n3\n' > "$sbox/home/.rc"
+  echo old > "$sbox/home/.old"; echo same > "$sbox/home/.same"
+  make_vault "$sbox" '[plain]\n.rc\n.old\n.same\n.new\n.many/\n[secret]\n.keys/\n' "$bare"
+  force_openssl_backend "$sbox/vault"
+  must_backup "$sbox" ""
+  assert_contains "first backup of this vault" "$OUT"
+  assert_contains "3 files, 15 B: 3 new" "$OUT"
+  assert_contains "2 files in one archive" "$OUT"
+  assert_contains "on this machine and on origin/main" "$OUT"
+  assert_not_contains "Writing objects" "$OUT" "git's own push output"
+
+  printf '1\n2\n3\n4\n5\n' > "$sbox/home/.rc"
+  rm "$sbox/home/.old"; echo new > "$sbox/home/.new"
+  echo "two, edited" > "$sbox/home/.keys/two"
+  touch -t 200001010000 "$sbox/home/.keys/one"
+  touch -t 203001010000 "$sbox/home/.keys/two"
+  must_backup "$sbox" ""
+  assert_contains "last backup: " "$OUT"
+  assert_contains "1 new, 1 changed, 1 deleted, 1 unchanged" "$OUT"
+  echo "$OUT" | grep -E '^ +changed +\.rc +\+2 +\+\+$' >/dev/null || fail_scenario "no line for .rc: $OUT"
+  echo "$OUT" | grep -E '^ +deleted +\.old +-1 +-$' >/dev/null || fail_scenario "no line for .old: $OUT"
+  echo "$OUT" | grep -E '^ +new +\.new +\+1 +\+$' >/dev/null || fail_scenario "no line for .new: $OUT"
+  assert_contains ".keys/two" "$OUT" "should name the secret file that was modified"
+  assert_not_contains ".keys/one" "$OUT" "this secret file was not modified"
+  assert_not_contains "two, edited" "$OUT" "the report must not print a secret"
+
+  must_backup "$sbox" ""
+  assert_contains "no changes to commit" "$OUT"
+  assert_contains "nothing to push" "$OUT"
+
+  # a long list is cut, and says so
+  mkdir "$sbox/home/.many"
+  i=0; while [ $i -lt 40 ]; do echo "$i" > "$sbox/home/.many/$i"; i=$((i+1)); done
+  must_backup "$sbox" "" --no-push
+  assert_contains "40 new" "$OUT"
+  assert_contains "and 25 more" "$OUT"
+  assert_contains "1 commit(s) not pushed yet" "$OUT"
+  assert_contains "on this machine only" "$OUT"
+
+  # another machine hears whose commits it just got
+  must_backup "$sbox" ""
+  dv_as "$sbox" 2 restore --from "$bare" --force >/dev/null || fail_scenario "restore failed"
+  echo more >> "$sbox/home/.same"
+  must_backup "$sbox" ""
+  must_backup "$sbox" 2
+  assert_contains "1 new commit(s) from the remote" "$OUT"
+
+  # a failed push still shows everything git had to say
+  printf '#!/bin/sh\necho "the server says no" >&2\nexit 1\n' > "$bare/hooks/pre-receive"
+  chmod +x "$bare/hooks/pre-receive"
+  echo more >> "$sbox/home/.same"
+  must_refuse "$sbox" "" "the server says no"
+  assert_contains "push failed" "$OUT"
+  rm "$bare/hooks/pre-receive"
+
+  must_backup "$sbox" "" --quiet
+  assert_eq "!! manifest entry matched nothing on disk: .old" "$OUT" "--quiet leaves only warnings"
+
+  case "$(on_terminal /bin/sh -c '[ -t 1 ] && [ -t 2 ] && echo is-a-terminal' </dev/null 2>&1)" in
+    *is-a-terminal*) ;;
+    *) return 0 ;;
+  esac
+  printf '1\nchanged\n' > "$sbox/home/.rc"
+  out="$(NO_COLOR='' TERM=xterm DV_ON_TERMINAL=1 dv "$sbox" backup 2>&1)" || fail_scenario "backup on a terminal failed: $out"
+  assert_contains "${esc}[32m+${esc}[0m${esc}[31m----${esc}[0m" "$out" "added lines green, removed lines red"
+}
 NAMES[55]="vault README: added when missing, never replaced"
 NAMES[56]="vault README: other machines and the git host"
 NAMES[57]="colors only on a terminal"
+NAMES[58]="backup reports what changed and where it is stored"
 
 if [ -n "$WORKER_ROOT" ]; then
   run_scenario "$1"

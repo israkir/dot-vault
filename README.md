@@ -91,6 +91,24 @@ This is the one chicken-and-egg problem worth calling out: your vault repo is pr
 | `dotvault version` | Print the version number. |
 | `dotvault help` | Show usage. |
 
+`backup` reports each step, and ends with where your files are now:
+
+```
+==> [2/5] Readable files - stored as they are, so git can show every change
+    64 files, 412 KB: 1 new, 2 changed, 1 deleted, 61 unchanged
+      new      .config/wezterm/server_picker.lua  +285         ++++++++++++++++++++++++
+      changed  .tmux.conf                         +85          ++++++++
+      changed  .zshrc                             +2 -30       +---
+      deleted  .inputrc                           -1           -
+...
+==> backup complete in 6s
+    readable  64 files, 412 KB: 1 new, 2 changed, 1 deleted, 61 unchanged
+    secret    14 files in one archive, 111 KB, re-encrypted
+    stored    on this machine and on origin/main (d1d1d9e)
+```
+
+The bars show added (`+`) and removed (`-`) lines, biggest change first, at most 15 files. Colors appear only on a terminal and never with `NO_COLOR` set. "Modified since the last encryption" goes by file dates, so it can name a secret file that was saved without a real change. `--quiet` prints warnings and errors only.
+
 The vault location resolves as: `--dir <path>` flag > `DOTVAULT_DIR` env var > `~/.dotvault` (default).
 
 ## How it's organized
