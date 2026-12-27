@@ -84,6 +84,15 @@ All notable changes to this project are documented here.
 
 ### Changed
 
+- All commands report in the style of `backup`: sections, `✓`/`!`/`✗` marks,
+  colors on a terminal, and the next command to run. `status` lists changed
+  files in aligned columns below a count, and ends with whether a backup,
+  push or restore is needed. Its wording changed, so scripts should use
+  `status --exit-code`.
+- `status` also reports an edited manifest or config and files it cannot read
+  as pending, and `status --exit-code` exits 2 for them.
+- `schedule status` shows the time of the installed job and, on macOS,
+  whether its last run failed.
 - `backup` reports what it does in five steps: commits that came from other
   machines, a line per changed file with added and removed lines, `[scan-ignore]`
   entries, which secret files were modified since the last encryption, and

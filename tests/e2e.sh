@@ -733,14 +733,15 @@ scenario_15() {
 
   local out
   out="$(dv "$sbox" status 2>&1)"
-  assert_contains "(none)" "$out" "status should report no drift right after a backup"
-  assert_contains "secret tier: unchanged" "$out"
+  assert_contains "all the same in the vault" "$out" "status should report no drift right after a backup"
+  assert_contains "in one archive, " "$out"
+  assert_contains "everything is backed up" "$out"
 
   echo "extra line" >> "$sbox/home/.zshrc"
   echo "more entropy $$" >> "$sbox/home/.ssh/id_ed25519.pub"
   out="$(dv "$sbox" status 2>&1)"
-  assert_contains "changed: .zshrc" "$out" "status should detect a changed plain-tier file"
-  assert_contains "secret tier: changed" "$out" "status should detect a changed secret-tier file"
+  assert_contains "changed  .zshrc" "$out" "status should detect a changed plain-tier file"
+  assert_contains "changed, the next backup encrypts them again" "$out" "status should detect a changed secret-tier file"
 }
 
 # ---------------------------------------------------------------------------
@@ -986,7 +987,7 @@ scenario_24() {
   printf '#!/bin/sh\nprintf 404\n' > "$sbox/stubs/curl"
   must_backup "$sbox" "" --no-push
   assert_eq "new-key" "$(secret_content "$sbox/vault" .ssh/id)" "the changed key never reached the vault"
-  assert_contains "secret tier: unchanged" "$(dv "$sbox" status 2>&1)"
+  assert_contains " in one archive, " "$(dv "$sbox" status 2>&1 | grep ", unchanged$")"
 }
 
 # ---------------------------------------------------------------------------
@@ -1126,7 +1127,7 @@ scenario_29() {
   assert_file "$sbox/vault/vault/plain/.config/tool/theme"
   assert_eq "sesame" "$(secret_content "$sbox/vault" .config/tool/auth)"
   git -C "$sbox/vault" log --all -p | grep -q sesame && fail_scenario "secret content reached readable history"
-  assert_contains "(none)" "$(dv "$sbox" status 2>&1)" "status should agree with backup"
+  assert_contains "all the same in the vault" "$(dv "$sbox" status 2>&1)" "status should agree with backup"
 }
 
 # ---------------------------------------------------------------------------
@@ -1207,7 +1208,7 @@ scenario_32() {
   must_backup "$sbox" 2
   must_backup "$sbox" 2
   assert_eq "z1" "$(git -C "$bare" show main:vault/plain/.zshrc)" "B reverted A's edit"
-  assert_contains "newer in the vault: .zshrc" "$(dv_as "$sbox" 2 status 2>&1)"
+  assert_contains "newer in the vault  .zshrc" "$(dv_as "$sbox" 2 status 2>&1)"
 
   # B edits another file: both survive. B edits the same file: stop.
   echo v1 > "$sbox/home2/.vimrc"
@@ -1672,7 +1673,7 @@ scenario_46() {
   dv "$sbox" status --exit-code >/dev/null 2>&1; rc=$?
   assert_exit 0 "$rc" "nothing pending"
   rm "$sbox/home/.b"
-  assert_contains "deleted: .b" "$(dv "$sbox" status 2>&1)"
+  assert_contains "deleted  .b" "$(dv "$sbox" status 2>&1)"
   dv "$sbox" status --exit-code >/dev/null 2>&1; rc=$?
   assert_exit 2 "$rc" "a pending deletion"
   must_backup "$sbox" "" --no-push
@@ -1984,7 +1985,7 @@ scenario_56() {
 # runner
 # ---------------------------------------------------------------------------
 
-ALL_SCENARIOS="0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58"
+ALL_SCENARIOS="0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59"
 declare -a NAMES
 NAMES[0]="bash -n / shellcheck advisory"
 NAMES[1]="init creates vault + manifest"
@@ -2150,10 +2151,104 @@ scenario_58() {
   out="$(NO_COLOR='' TERM=xterm DV_ON_TERMINAL=1 dv "$sbox" backup 2>&1)" || fail_scenario "backup on a terminal failed: $out"
   assert_contains "${esc}[32m+${esc}[0m${esc}[31m----${esc}[0m" "$out" "added lines green, removed lines red"
 }
+# ---------------------------------------------------------------------------
+# 59: status sums up and names the command to run next, and every command is
+#     colored on a terminal and free of color codes everywhere else
+# ---------------------------------------------------------------------------
+scenario_59() {
+  local sbox; sbox="$(new_sandbox)"
+  local bare; bare="$(sandbox_bare "$sbox")"
+  local esc=$'\033' out cmd rc
+  mkdir "$sbox/home/.keys"
+  echo one > "$sbox/home/.keys/one"
+  echo a > "$sbox/home/.a"; echo b > "$sbox/home/.b"; echo c > "$sbox/home/.c"
+  make_vault "$sbox" '[plain]\n.a\n.b\n.c\n.new*\n.d/\n[secret]\n.keys/\n' "$bare"
+  out="$(dv "$sbox" status 2>&1)"
+  assert_contains "no backup yet" "$out"
+  assert_contains "nothing pushed yet" "$out"
+  must_backup "$sbox" ""
+  dv_as "$sbox" 2 restore --from "$bare" --force >/dev/null || fail_scenario "restore failed"
+
+  out="$(dv "$sbox" status 2>&1)"
+  assert_contains "✓ 3 files, all the same in the vault" "$out"
+  assert_contains "✓ in sync with origin/main" "$out"
+  assert_contains "==> everything is backed up" "$out"
+  assert_not_contains "→" "$out" "nothing left to do"
+
+  # the manifest is part of the backup too
+  echo '# edited' >> "$sbox/vault/manifest"
+  out="$(dv "$sbox" status --exit-code 2>&1)"; rc=$?
+  assert_exit 2 "$rc" "an edited manifest is pending"
+  assert_contains "were edited since the last backup" "$out"
+  must_backup "$sbox" ""
+
+  # a file that would stop the next backup (root can read everything)
+  if [ "$(id -u)" -ne 0 ]; then
+    echo x > "$sbox/home/.new1"; chmod 000 "$sbox/home/.new1"
+    out="$(dv "$sbox" status --exit-code 2>&1)"; rc=$?
+    assert_exit 2 "$rc" "a file that cannot be read"
+    assert_contains "==> the next backup will fail" "$out"
+    rm -f "$sbox/home/.new1"
+  fi
+
+  # changed here: every file named, with a count, and one thing to run
+  mkdir "$sbox/home/.d"
+  echo x > "$sbox/home/.d/"$'esc\033[31mape'
+  echo more >> "$sbox/home/.a"; rm "$sbox/home/.b"
+  echo more >> "$sbox/home/.keys/one"
+  touch -t 203001010000 "$sbox/home/.keys/one"
+  out="$(dv "$sbox" status 2>&1)"
+  assert_contains "! 3 files: 1 new, 1 changed, 1 deleted, 1 unchanged" "$out"
+  assert_contains "      changed  .a" "$out"
+  assert_contains "      deleted  .b" "$out"
+  assert_contains "      new      .d/esc?[31mape" "$out" "control characters in a file name"
+  assert_contains "modified since the last encryption:" "$out"
+  assert_contains "      .keys/one" "$out"
+  assert_contains "==> backup needed" "$out"
+  assert_contains "dotvault backup" "$out"
+
+  must_backup "$sbox" "" --no-push
+  assert_contains "==> push needed" "$(dv "$sbox" status 2>&1)"
+  must_backup "$sbox" ""
+
+  # changed on the other machine only, then on both
+  out="$(dv_as "$sbox" 2 status 2>&1)"
+  assert_contains "new commit(s) from other machines" "$out"
+  assert_contains "==> restore needed" "$out"
+  assert_contains "pull --ff-only" "$out"
+  must_backup "$sbox" 2
+  echo other >> "$sbox/home2/.a"
+  out="$(dv_as "$sbox" 2 status 2>&1)"
+  assert_contains "changed in both places  .a" "$out"
+  assert_contains "==> conflict" "$out"
+  assert_contains "dotvault restore --only plain" "$out"
+
+  # the terminal check decides, not the command
+  for cmd in "help" "version" "status" "verify" "restore --dry-run" "restore --force" "pass test" "schedule status" "schedule install --print"; do
+    # shellcheck disable=SC2086 # a command and its options
+    out="$(NO_COLOR='' TERM=xterm dv "$sbox" $cmd 2>&1)" || fail_scenario "$cmd failed: $out"
+    assert_not_contains "$esc" "$out" "$cmd, not on a terminal"
+  done
+  case "$(on_terminal /bin/sh -c '[ -t 1 ] && [ -t 2 ] && echo is-a-terminal' </dev/null 2>&1)" in
+    *is-a-terminal*) ;;
+    *) return 0 ;;
+  esac
+  for cmd in "help" "status" "verify" "restore --dry-run" "restore --force" "pass test" "schedule status"; do
+    # shellcheck disable=SC2086
+    out="$(NO_COLOR='' TERM=xterm DV_ON_TERMINAL=1 dv "$sbox" $cmd 2>&1)" || fail_scenario "$cmd failed: $out"
+    assert_contains "${esc}[" "$out" "$cmd on a terminal"
+    # shellcheck disable=SC2086
+    out="$(NO_COLOR=1 TERM=xterm DV_ON_TERMINAL=1 dv "$sbox" $cmd 2>&1)" || fail_scenario "$cmd failed: $out"
+    assert_not_contains "$esc" "$out" "$cmd with NO_COLOR"
+  done
+  out="$(NO_COLOR='' TERM=xterm DV_ON_TERMINAL=1 dv_as "$sbox" 3 status 2>&1)"
+  assert_contains "Create one:  ${esc}[1mdotvault init" "$out" "the command to run stands out in an error"
+}
 NAMES[55]="vault README: added when missing, never replaced"
 NAMES[56]="vault README: other machines and the git host"
 NAMES[57]="colors only on a terminal"
 NAMES[58]="backup reports what changed and where it is stored"
+NAMES[59]="every command: same style, next step, no stray colors"
 
 if [ -n "$WORKER_ROOT" ]; then
   run_scenario "$1"

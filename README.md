@@ -82,7 +82,7 @@ This is the one chicken-and-egg problem worth calling out: your vault repo is pr
 | `dotvault init [--dir D] [--remote URL] [--from URL] [--yes]` | Create a new vault (interactive remote setup if `--remote` omitted), or clone an existing one (`--from`). |
 | `dotvault backup [--no-push] [--force] [--quiet] [--notify]` | Rebuild the readable tier, scan for leaked secrets, re-encrypt the secret tier if it changed, commit, push (including earlier commits that could not be pushed). `--force` settles conflicts with another machine in favour of this one and allows deleting most of the vault. `--notify` shows a desktop notification on failure. |
 | `dotvault restore [--from URL] [--dry-run] [--force] [--only plain\|secrets]` | Verify, decrypt, and write files back into `$HOME`. Lists what it will do and asks first; `--force` skips the question. |
-| `dotvault status [--exit-code]` | Show drift between `$HOME` and the vault, and git ahead/behind. With `--exit-code`, exits 2 if a backup, restore or push is pending. |
+| `dotvault status [--exit-code]` | Show what differs between `$HOME`, the vault and the remote, and which command to run next. With `--exit-code`, exits 2 if a backup, restore or push is pending. |
 | `dotvault verify` | Prove the secret tier is decryptable without touching `$HOME` (integrity check + listing). |
 | `dotvault pass set` | Store your vault passphrase in the macOS Keychain (or get guidance on Linux). |
 | `dotvault pass change` | Re-encrypt the secret tier with a new passphrase. Reads the new one from `DOTVAULT_NEW_PASSPHRASE` when there is no terminal. |
@@ -107,7 +107,28 @@ This is the one chicken-and-egg problem worth calling out: your vault repo is pr
     stored    on this machine and on origin/main (d1d1d9e)
 ```
 
-The bars show added (`+`) and removed (`-`) lines, biggest change first, at most 15 files. Colors appear only on a terminal and never with `NO_COLOR` set. "Modified since the last encryption" goes by file dates, so it can name a secret file that was saved without a real change. `--quiet` prints warnings and errors only.
+The bars show added (`+`) and removed (`-`) lines, biggest change first, at most 15 files. "Modified since the last encryption" goes by file dates, so it can name a secret file that was saved without a real change. `--quiet` prints warnings and errors only.
+
+`status` shows what is pending without changing anything, and ends with what to run next:
+
+```
+==> status of laptop against /Users/alice/.dotvault
+    last backup: 3 days ago (d1d1d9e), 41 in the history
+==> Readable files
+    ! 64 files: 1 new, 1 changed, 1 deleted, 62 unchanged
+      new      .config/kitty/theme.conf
+      changed  .zshrc
+      deleted  .inputrc
+==> Secret files
+    ✓ 14 files in one archive, 111 KB, unchanged
+    last encrypted 2026-12-20T09:00:04Z on laptop
+==> Remote - git@github.com:alice/dotvault.git (main)
+    ✓ in sync with origin/main
+==> backup needed
+    → store what changed here:  dotvault backup
+```
+
+All commands use the same marks: `✓` is fine, `!` is worth a look, `✗` is a conflict or a failure, `→` is the next step with the command for it. Green, yellow and red say the same. Colors appear only on a terminal, and never with `NO_COLOR` set or `TERM=dumb`. The wording is meant for people and may change; scripts should use `status --exit-code`.
 
 The vault location resolves as: `--dir <path>` flag > `DOTVAULT_DIR` env var > `~/.dotvault` (default).
 
